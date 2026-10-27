@@ -70,6 +70,8 @@ public class KafkaCommitOffsetTest {
 
   @Test
   public void testCommitOffsetDoFn() {
+    java.util.concurrent.atomic.AtomicInteger factoryCalls =
+        new java.util.concurrent.atomic.AtomicInteger();
     ReadSourceDescriptors<Object, Object> descriptors =
         ReadSourceDescriptors.read()
             .withBootstrapServers("bootstrap_server")
@@ -78,6 +80,7 @@ public class KafkaCommitOffsetTest {
                 (SerializableFunction<Map<String, Object>, Consumer<byte[], byte[]>>)
                     input -> {
                       Assert.assertEquals("group1", input.get(ConsumerConfig.GROUP_ID_CONFIG));
+                      factoryCalls.incrementAndGet();
                       return consumer;
                     });
     CommitOffsetDoFn doFn = new CommitOffsetDoFn(descriptors);
@@ -95,6 +98,8 @@ public class KafkaCommitOffsetTest {
     doFn.processElement(
         KV.of(KafkaSourceDescriptor.of(topicPartition1, null, null, null, null, null), 3L));
     Assert.assertEquals(4L, (long) consumer.commitOffsets.get(topicPartition1));
+    Assert.assertEquals(1, factoryCalls.get());
+    doFn.finishBundle();
   }
 
   KafkaRecord<String, String> makeTestRecord(int i) {

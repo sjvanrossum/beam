@@ -17,8 +17,6 @@
  */
 package org.apache.beam.sdk.io.kafka;
 
-import static com.google.common.base.Preconditions.checkState;
-
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -41,7 +39,6 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.kafka.clients.consumer.Consumer;
-import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.joda.time.Duration;
@@ -70,6 +67,8 @@ public class KafkaCommitOffset<K, V>
     private final Map<String, Object> consumerConfig;
     private final SerializableFunction<Map<String, Object>, Consumer<byte[], byte[]>>
         consumerFactoryFn;
+    private transient @MonotonicNonNull Map<Map<String, Object>, Consumer<byte[], byte[]>>
+        consumers;
 
     CommitOffsetDoFn(KafkaIO.ReadSourceDescriptors<?, ?> readSourceDescriptors) {
       consumerConfig = readSourceDescriptors.getConsumerConfig();
@@ -81,35 +80,49 @@ public class KafkaCommitOffset<K, V>
     @RequiresStableInput
     @ProcessElement
     public void processElement(@Element KV<KafkaSourceDescriptor, Long> element) {
+      Map<Map<String, Object>, Consumer<byte[], byte[]>> consumers = this.consumers;
+      if (consumers == null) {
+        consumers = new HashMap<>();
+        this.consumers = consumers;
+      }
       Map<String, Object> updatedConsumerConfig =
-          overrideBootstrapServersConfig(consumerConfig, element.getKey());
-      try (Consumer<byte[], byte[]> consumer = consumerFactoryFn.apply(updatedConsumerConfig)) {
-        try {
-          consumer.commitSync(
-              Collections.singletonMap(
-                  element.getKey().getTopicPartition(),
-                  new OffsetAndMetadata(element.getValue() + 1)));
-        } catch (Exception e) {
-          COMMIT_FAILURES.inc();
-          // TODO: consider retrying.
-          LOG.warn("Getting exception when committing offset: {}", e.getMessage());
-        }
+          KafkaIOUtils.overrideBootstrapServersConfig(consumerConfig, element.getKey());
+      try {
+        Consumer<byte[], byte[]> consumer =
+            consumers.computeIfAbsent(updatedConsumerConfig, consumerFactoryFn::apply);
+        consumer.commitSync(
+            Collections.singletonMap(
+                element.getKey().getTopicPartition(),
+                new OffsetAndMetadata(element.getValue() + 1)));
+      } catch (Exception e) {
+        COMMIT_FAILURES.inc();
+        // TODO: consider retrying.
+        LOG.warn("Getting exception when committing offset: {}", e.getMessage());
       }
     }
 
-    private Map<String, Object> overrideBootstrapServersConfig(
-        Map<String, Object> currentConfig, KafkaSourceDescriptor description) {
-      checkState(
-          currentConfig.containsKey(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG)
-              || description.getBootStrapServers() != null);
-      Map<String, Object> config = new HashMap<>(currentConfig);
-      if (description.getBootStrapServers() != null
-          && !description.getBootStrapServers().isEmpty()) {
-        config.put(
-            ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
-            String.join(",", description.getBootStrapServers()));
+    @FinishBundle
+    public void finishBundle() {
+      closeConsumers();
+    }
+
+    @Teardown
+    public void teardown() {
+      closeConsumers();
+    }
+
+    private void closeConsumers() {
+      final Map<Map<String, Object>, Consumer<byte[], byte[]>> consumers = this.consumers;
+      if (consumers != null) {
+        for (Consumer<byte[], byte[]> consumer : consumers.values()) {
+          try {
+            consumer.close();
+          } catch (Exception e) {
+            LOG.warn("Failed to close consumer", e);
+          }
+        }
+        consumers.clear();
       }
-      return config;
     }
   }
 

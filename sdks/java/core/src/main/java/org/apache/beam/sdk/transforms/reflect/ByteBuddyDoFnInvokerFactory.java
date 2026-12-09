@@ -42,8 +42,6 @@ import net.bytebuddy.description.type.TypeDescription;
 import net.bytebuddy.description.type.TypeDescription.ForLoadedType;
 import net.bytebuddy.description.type.TypeList;
 import net.bytebuddy.dynamic.DynamicType;
-import net.bytebuddy.dynamic.loading.ClassInjector;
-import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.dynamic.scaffold.InstrumentedType;
 import net.bytebuddy.dynamic.scaffold.subclass.ConstructorStrategy;
 import net.bytebuddy.implementation.ExceptionMethod;
@@ -114,6 +112,7 @@ import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.IsBounde
 import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker.TruncateResult;
 import org.apache.beam.sdk.transforms.splittabledofn.WatermarkEstimator;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
+import org.apache.beam.sdk.util.ByteBuddyUtils;
 import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
@@ -678,45 +677,11 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     Class<? extends DoFnInvoker<?, ?>> res =
         (Class<? extends DoFnInvoker<?, ?>>)
             unloaded
-                .load(findClassLoader(fnClass.getClassLoader()), getClassLoadingStrategy(fnClass))
+                .load(
+                    findClassLoader(fnClass.getClassLoader()),
+                    ByteBuddyUtils.getClassLoadingStrategy(fnClass))
                 .getLoaded();
     return res;
-  }
-
-  private static ClassLoadingStrategy<ClassLoader> getClassLoadingStrategy(Class<?> targetClass) {
-    try {
-      ClassLoadingStrategy<ClassLoader> strategy;
-      if (ClassInjector.UsingLookup.isAvailable()) {
-        @SuppressWarnings(
-            "nullness") // Method.invoke not annotated to allow null receiver, so we lie
-        @NonNull Object nullObjectForStaticMethodInvocation = null;
-
-        Class<?> methodHandles = Class.forName("java.lang.invoke.MethodHandles");
-        Object lookup =
-            checkStateNotNull(
-                methodHandles.getMethod("lookup").invoke(nullObjectForStaticMethodInvocation),
-                "'MethodHandles.lookup' declared available, but lookup returned null");
-
-        Method privateLookupIn =
-            methodHandles.getMethod(
-                "privateLookupIn",
-                Class.class,
-                Class.forName("java.lang.invoke.MethodHandles$Lookup"));
-
-        Object privateLookup =
-            checkStateNotNull(
-                privateLookupIn.invoke(nullObjectForStaticMethodInvocation, targetClass, lookup),
-                "MethodHandles.Lookup.privateLookupIn not available");
-        strategy = ClassLoadingStrategy.UsingLookup.of(privateLookup);
-      } else if (ClassInjector.UsingReflection.isAvailable()) {
-        strategy = ClassLoadingStrategy.Default.INJECTION;
-      } else {
-        throw new IllegalStateException("No code generation strategy available");
-      }
-      return strategy;
-    } catch (ReflectiveOperationException e) {
-      throw new LinkageError(e.getMessage(), e);
-    }
   }
 
   private static Implementation getRestrictionCoderDelegation(

@@ -34,22 +34,26 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Supplier;
 import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.ClassFileVersion;
+import net.bytebuddy.asm.AsmVisitorWrapper;
 import net.bytebuddy.description.field.FieldDescription;
 import net.bytebuddy.description.method.MethodDescription;
+import net.bytebuddy.description.modifier.FieldManifestation;
+import net.bytebuddy.description.modifier.TypeManifestation;
 import net.bytebuddy.description.modifier.Visibility;
 import net.bytebuddy.description.type.TypeDescription;
 import net.bytebuddy.description.type.TypeDescription.ForLoadedType;
 import net.bytebuddy.description.type.TypeList;
 import net.bytebuddy.dynamic.DynamicType;
+import net.bytebuddy.dynamic.VisibilityBridgeStrategy;
 import net.bytebuddy.dynamic.scaffold.InstrumentedType;
 import net.bytebuddy.dynamic.scaffold.subclass.ConstructorStrategy;
-import net.bytebuddy.implementation.ExceptionMethod;
-import net.bytebuddy.implementation.FixedValue;
 import net.bytebuddy.implementation.Implementation;
 import net.bytebuddy.implementation.Implementation.Context;
-import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bytecode.ByteCodeAppender;
+import net.bytebuddy.implementation.bytecode.Duplication;
 import net.bytebuddy.implementation.bytecode.StackManipulation;
 import net.bytebuddy.implementation.bytecode.StackManipulation.Compound;
 import net.bytebuddy.implementation.bytecode.Throw;
@@ -62,9 +66,9 @@ import net.bytebuddy.implementation.bytecode.member.FieldAccess;
 import net.bytebuddy.implementation.bytecode.member.MethodInvocation;
 import net.bytebuddy.implementation.bytecode.member.MethodReturn;
 import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess;
+import net.bytebuddy.jar.asm.ClassWriter;
 import net.bytebuddy.jar.asm.Label;
 import net.bytebuddy.jar.asm.MethodVisitor;
-import net.bytebuddy.jar.asm.Opcodes;
 import net.bytebuddy.jar.asm.Type;
 import net.bytebuddy.matcher.ElementMatchers;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
@@ -117,13 +121,44 @@ import org.apache.beam.sdk.util.UserCodeException;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
-import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
 /** Dynamically generates a {@link DoFnInvoker} instances for invoking a {@link DoFn}. */
 @SuppressWarnings({"rawtypes"})
 class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
+
+  // Context.Disabled avoids synthetic <clinit> and cached-field scaffolding; note that it forbids
+  // MethodDelegation.to(...) and implementationContext.cache(...).
+  private static final ByteBuddy BYTE_BUDDY =
+      new ByteBuddy(ClassFileVersion.ofThisVm(ClassFileVersion.JAVA_V11))
+          .with(Implementation.Context.Disabled.Factory.INSTANCE)
+          .with(VisibilityBridgeStrategy.Default.NEVER);
+
+  private static final String THROWABLE_INTERNAL_NAME = Type.getInternalName(Throwable.class);
+
+  private static final MethodDescription CREATE_USER_CODE_EXCEPTION;
+  private static final MethodDescription PROCESS_CONTINUATION_STOP_METHOD;
+  private static final MethodDescription VALIDATE_SIZE_METHOD;
+  private static final MethodDescription DOFN_INVOKER_BASE_CONSTRUCTOR;
+
+  static {
+    try {
+      CREATE_USER_CODE_EXCEPTION =
+          new MethodDescription.ForLoadedMethod(
+              UserCodeException.class.getDeclaredMethod("wrap", Throwable.class));
+      PROCESS_CONTINUATION_STOP_METHOD =
+          new MethodDescription.ForLoadedMethod(DoFn.ProcessContinuation.class.getMethod("stop"));
+      VALIDATE_SIZE_METHOD =
+          new MethodDescription.ForLoadedMethod(
+              DefaultGetSize.class.getMethod("validateSize", double.class));
+      DOFN_INVOKER_BASE_CONSTRUCTOR =
+          new MethodDescription.ForLoadedConstructor(
+              DoFnInvokerBase.class.getDeclaredConstructor(DoFn.class));
+    } catch (NoSuchMethodException | SecurityException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
 
   public static final String SETUP_CONTEXT_PARAMETER_METHOD = "setupContext";
   public static final String START_BUNDLE_CONTEXT_PARAMETER_METHOD = "startBundleContext";
@@ -335,6 +370,107 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     public DoFn<InputT, OutputT> getFn() {
       return delegate;
     }
+
+    @Override
+    public void invokeStartBundle(DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {}
+
+    @Override
+    public void invokeFinishBundle(DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {}
+
+    @Override
+    public void invokeSetup(DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {}
+
+    @Override
+    public void invokeTeardown() {}
+
+    @Override
+    public void invokeOnWindowExpiration(DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {}
+
+    @Override
+    @SuppressWarnings("TypeParameterUnusedInFormals")
+    public <RestrictionT> RestrictionT invokeGetInitialRestriction(
+        DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void invokeSplitRestriction(DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      DefaultSplitRestriction.invokeSplitRestriction(arguments);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <RestrictionT> @Nullable TruncateResult<RestrictionT> invokeTruncateRestriction(
+        DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      return (TruncateResult<RestrictionT>)
+          DefaultTruncateRestriction.invokeTruncateRestriction(arguments);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <RestrictionT> Coder<RestrictionT> invokeGetRestrictionCoder(CoderRegistry registry) {
+      DoFnSignature signature = DoFnSignatures.getSignature(delegate.getClass());
+      if (!signature.processElement().isSplittable()) {
+        throw new UnsupportedOperationException();
+      }
+      try {
+        return (Coder<RestrictionT>)
+            registry.getCoder(checkStateNotNull(signature.getInitialRestriction()).restrictionT());
+      } catch (CannotProvideCoderException e) {
+        throw sneakyThrow(e);
+      }
+    }
+
+    @Override
+    public <RestrictionT, PositionT> RestrictionTracker<RestrictionT, PositionT> invokeNewTracker(
+        DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      return DefaultNewTracker.invokeNewTracker(arguments);
+    }
+
+    @Override
+    public double invokeGetSize(DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      return DefaultGetSize.invokeGetSize(arguments);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <WatermarkEstimatorStateT>
+        Coder<WatermarkEstimatorStateT> invokeGetWatermarkEstimatorStateCoder(
+            CoderRegistry registry) {
+      DoFnSignature signature = DoFnSignatures.getSignature(delegate.getClass());
+      if (!signature.processElement().isSplittable()) {
+        throw new UnsupportedOperationException();
+      }
+      TypeDescriptor<?> stateType =
+          signature.getInitialWatermarkEstimatorState() == null
+              ? TypeDescriptors.voids()
+              : signature.getInitialWatermarkEstimatorState().watermarkEstimatorStateT();
+      try {
+        return (Coder<WatermarkEstimatorStateT>) registry.getCoder(stateType);
+      } catch (CannotProvideCoderException e) {
+        throw sneakyThrow(e);
+      }
+    }
+
+    @SuppressWarnings({"unchecked", "TypeParameterUnusedInFormals"})
+    private static <T extends Throwable> RuntimeException sneakyThrow(Throwable t) throws T {
+      throw (T) t;
+    }
+
+    @Override
+    @SuppressWarnings({"nullness", "TypeParameterUnusedInFormals"})
+    public <WatermarkEstimatorStateT>
+        WatermarkEstimatorStateT invokeGetInitialWatermarkEstimatorState(
+            DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      return null;
+    }
+
+    @Override
+    public <WatermarkEstimatorStateT>
+        WatermarkEstimator<WatermarkEstimatorStateT> invokeNewWatermarkEstimator(
+            DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
+      return DefaultNewWatermarkEstimator.invokeNewWatermarkEstimator(arguments);
+    }
   }
 
   /** Returns the {@link DoFnInvoker} for the given {@link DoFn}. */
@@ -465,54 +601,6 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     }
   }
 
-  /** Default implementation of {@link DoFn.GetRestrictionCoder}, for delegation by bytebuddy. */
-  public static class DefaultRestrictionCoder {
-    private final TypeDescriptor<?> restrictionType;
-
-    DefaultRestrictionCoder(TypeDescriptor<?> restrictionType) {
-      this.restrictionType = restrictionType;
-    }
-
-    @SuppressWarnings({"unused", "unchecked"})
-    public <RestrictionT> Coder<RestrictionT> invokeGetRestrictionCoder(CoderRegistry registry)
-        throws CannotProvideCoderException {
-      return (Coder) registry.getCoder(restrictionType);
-    }
-  }
-
-  /**
-   * Default implementation of {@link DoFn.GetWatermarkEstimatorStateCoder}, for delegation by
-   * bytebuddy.
-   */
-  public static class DefaultWatermarkEstimatorStateCoder {
-    private final TypeDescriptor<?> watermarkEstimatorStateType;
-
-    DefaultWatermarkEstimatorStateCoder(TypeDescriptor<?> watermarkEstimatorStateType) {
-      this.watermarkEstimatorStateType = watermarkEstimatorStateType;
-    }
-
-    @SuppressWarnings({"unused", "unchecked"})
-    public <WatermarkEstimatorStateT>
-        Coder<WatermarkEstimatorStateT> invokeGetWatermarkEstimatorStateCoder(
-            CoderRegistry registry) throws CannotProvideCoderException {
-      return (Coder) registry.getCoder(watermarkEstimatorStateType);
-    }
-  }
-
-  /**
-   * Default implementation for {@link DoFn.GetInitialWatermarkEstimatorState}, for delegation by
-   * bytebuddy.
-   */
-  public static class DefaultGetInitialWatermarkEstimatorState {
-    /** The default watermark estimator state is {@code null}. */
-    @SuppressWarnings("unused")
-    public static <InputT, OutputT, WatermarkEstimatorStateT> @Nullable
-        WatermarkEstimator<WatermarkEstimatorStateT> invokeNewWatermarkEstimator(
-            DoFnInvoker.ArgumentProvider<InputT, OutputT> argumentProvider) {
-      return null;
-    }
-  }
-
   /** Default implementation of {@link DoFn.NewWatermarkEstimator}, for delegation by bytebuddy. */
   public static class DefaultNewWatermarkEstimator {
 
@@ -608,69 +696,113 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     // when the same DoFn class is used with different generic types.
     String typeSuffix = generateTypeSuffix(inputType, outputType);
 
-    final TypeDescription clazzDescription = new TypeDescription.ForLoadedType(fnClass);
+    if (signature.processElement().isSplittable() && signature.getRestrictionCoder() == null) {
+      checkStateNotNull(
+          signature.getInitialRestriction(),
+          "@GetRestrictionCoder provided but @GetInitialRestriction not provided:"
+              + " please add @GetInitialRestriction");
+    }
 
     DynamicType.Builder<?> builder =
-        new ByteBuddy()
+        BYTE_BUDDY
             // Create subclasses inside the target class, to have access to
             // private and package-private bits
             .with(StableInvokerNamingStrategy.forDoFnClass(fnClass).withSuffix(typeSuffix))
 
             // class <invoker class> extends DoFnInvokerBase {
             .subclass(DoFnInvokerBase.class, ConstructorStrategy.Default.NO_CONSTRUCTORS)
+            .modifiers(Visibility.PUBLIC, TypeManifestation.FINAL)
 
-            //   public <invoker class>(<fn class> delegate) { this.delegate = delegate; }
+            // Intentionally shadows DoFnInvokerBase.delegate with the concrete fnClass type so
+            // generated methods can invoke user methods without checkcast and with a final field.
+            //   private final <fn class> delegate;
+            .defineField(
+                FN_DELEGATE_FIELD_NAME, fnClass, Visibility.PRIVATE, FieldManifestation.FINAL)
+
+            //   public <invoker class>(<fn class> delegate) {
+            //     super(delegate); this.delegate = delegate;
+            //   }
             .defineConstructor(Visibility.PUBLIC)
             .withParameter(fnClass)
-            .intercept(new InvokerConstructor(DoFnInvokerBase.class))
+            .intercept(InvokerConstructor.INSTANCE)
 
             //   public invokeProcessElement(ProcessContext, ExtraContextFactory) {
             //     delegate.<@ProcessElement>(... pass just the right args ...);
             //   }
             .method(ElementMatchers.named("invokeProcessElement"))
-            .intercept(new ProcessElementDelegation(clazzDescription, signature.processElement()))
+            .intercept(new ProcessElementDelegation(signature.processElement()));
 
-            //   public invokeStartBundle(Context c) { delegate.<@StartBundle>(c); }
-            //   ... etc ...
-            .method(ElementMatchers.named("invokeStartBundle"))
-            .intercept(
-                delegateMethodWithExtraParametersOrNoop(clazzDescription, signature.startBundle()))
-            .method(ElementMatchers.named("invokeFinishBundle"))
-            .intercept(
-                delegateMethodWithExtraParametersOrNoop(clazzDescription, signature.finishBundle()))
-            .method(ElementMatchers.named("invokeSetup"))
-            .intercept(delegateMethodWithExtraParametersOrNoop(clazzDescription, signature.setup()))
-            .method(ElementMatchers.named("invokeTeardown"))
-            .intercept(delegateOrNoop(clazzDescription, signature.teardown()))
-            .method(ElementMatchers.named("invokeOnWindowExpiration"))
-            .intercept(
-                delegateMethodWithExtraParametersOrNoop(
-                    clazzDescription, signature.onWindowExpiration()))
-            .method(ElementMatchers.named("invokeGetInitialRestriction"))
-            .intercept(
-                delegateMethodWithExtraParametersOrThrow(
-                    clazzDescription, signature.getInitialRestriction()))
-            .method(ElementMatchers.named("invokeSplitRestriction"))
-            .intercept(splitRestrictionDelegation(clazzDescription, signature.splitRestriction()))
-            .method(ElementMatchers.named("invokeTruncateRestriction"))
-            .intercept(
-                truncateRestrictionDelegation(clazzDescription, signature.truncateRestriction()))
-            .method(ElementMatchers.named("invokeGetRestrictionCoder"))
-            .intercept(getRestrictionCoderDelegation(clazzDescription, signature))
-            .method(ElementMatchers.named("invokeNewTracker"))
-            .intercept(newTrackerDelegation(clazzDescription, signature.newTracker()))
-            .method(ElementMatchers.named("invokeGetSize"))
-            .intercept(getSizeDelegation(clazzDescription, signature.getSize()))
-            .method(ElementMatchers.named("invokeGetWatermarkEstimatorStateCoder"))
-            .intercept(getWatermarkEstimatorStateCoderDelegation(clazzDescription, signature))
-            .method(ElementMatchers.named("invokeGetInitialWatermarkEstimatorState"))
-            .intercept(
-                getInitialWatermarkEstimatorStateDelegation(
-                    clazzDescription, signature.getInitialWatermarkEstimatorState()))
-            .method(ElementMatchers.named("invokeNewWatermarkEstimator"))
-            .intercept(
-                newWatermarkEstimatorDelegation(
-                    clazzDescription, signature.newWatermarkEstimator()));
+    // Only override optional DoFnInvoker methods when the DoFn defines them; defaults are
+    // inherited directly from DoFnInvokerBase.
+    builder =
+        interceptWithExtraParametersIfPresent(builder, "invokeStartBundle", signature.startBundle());
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeFinishBundle", signature.finishBundle());
+    builder = interceptWithExtraParametersIfPresent(builder, "invokeSetup", signature.setup());
+    DoFnSignature.@Nullable LifecycleMethod teardown = signature.teardown();
+    if (teardown != null) {
+      builder =
+          builder
+              .method(ElementMatchers.named("invokeTeardown"))
+              .intercept(new DoFnMethodDelegation(teardown.targetMethod()));
+    }
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeOnWindowExpiration", signature.onWindowExpiration());
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeGetInitialRestriction", signature.getInitialRestriction());
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeSplitRestriction", signature.splitRestriction());
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeTruncateRestriction", signature.truncateRestriction());
+    DoFnSignature.@Nullable GetRestrictionCoderMethod getRestrictionCoder =
+        signature.getRestrictionCoder();
+    if (signature.processElement().isSplittable() && getRestrictionCoder != null) {
+      builder =
+          builder
+              .method(ElementMatchers.named("invokeGetRestrictionCoder"))
+              .intercept(
+                  new DowncastingParametersMethodDelegation(getRestrictionCoder.targetMethod()));
+    }
+    builder =
+        interceptWithExtraParametersIfPresent(builder, "invokeNewTracker", signature.newTracker());
+    DoFnSignature.@Nullable GetSizeMethod getSize = signature.getSize();
+    if (getSize != null) {
+      builder =
+          builder
+              .method(ElementMatchers.named("invokeGetSize"))
+              .intercept(new GetSizeDelegation(getSize));
+    }
+    DoFnSignature.@Nullable GetWatermarkEstimatorStateCoderMethod getWatermarkEstimatorStateCoder =
+        signature.getWatermarkEstimatorStateCoder();
+    if (signature.processElement().isSplittable() && getWatermarkEstimatorStateCoder != null) {
+      builder =
+          builder
+              .method(ElementMatchers.named("invokeGetWatermarkEstimatorStateCoder"))
+              .intercept(
+                  new DowncastingParametersMethodDelegation(
+                      getWatermarkEstimatorStateCoder.targetMethod()));
+    }
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder,
+            "invokeGetInitialWatermarkEstimatorState",
+            signature.getInitialWatermarkEstimatorState());
+    builder =
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeNewWatermarkEstimator", signature.newWatermarkEstimator());
+
+    // All generated control-flow merges in this class have identical reference types on
+    // incoming edges, so ASM's COMPUTE_FRAMES never triggers getCommonSuperClass on user
+    // classes.
+    builder =
+        builder.visit(
+            new AsmVisitorWrapper.ForDeclaredMethods()
+                .writerFlags(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS));
 
     DynamicType.Unloaded<?> unloaded = builder.make();
     @SuppressWarnings("unchecked")
@@ -684,121 +816,48 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     return res;
   }
 
-  private static Implementation getRestrictionCoderDelegation(
-      TypeDescription doFnType, DoFnSignature signature) {
-    if (signature.processElement().isSplittable()) {
-      if (signature.getRestrictionCoder() == null) {
-        checkStateNotNull(
-            signature.getInitialRestriction(),
-            "@GetRestrictionCoder provided but @GetInitialRestriction not provided:"
-                + " please add @GetInitialRestriction");
-        return MethodDelegation.to(
-            new DefaultRestrictionCoder(signature.getInitialRestriction().restrictionT()));
-      } else {
-        return new DowncastingParametersMethodDelegation(
-            doFnType, signature.getRestrictionCoder().targetMethod());
-      }
-    } else {
-      return ExceptionMethod.throwing(UnsupportedOperationException.class);
+  private static DynamicType.Builder<?> interceptWithExtraParametersIfPresent(
+      DynamicType.Builder<?> builder,
+      String methodName,
+      DoFnSignature.@Nullable MethodWithExtraParameters method) {
+    return method == null
+        ? builder
+        : builder
+            .method(ElementMatchers.named(methodName))
+            .intercept(new DoFnMethodWithExtraParametersDelegation(method));
+  }
+
+  static StackManipulation pushTargetAndExtraParameters(
+      FieldDescription delegateField,
+      List<DoFnSignature.Parameter> extraParams,
+      int argumentProviderSlot,
+      int delegateCacheSlot) {
+    StackManipulation loadCachedDelegate =
+        MethodVariableAccess.REFERENCE.loadFrom(delegateCacheSlot);
+    boolean[] delegateUsed = {false};
+    Supplier<StackManipulation> pushDelegate =
+        () -> {
+          delegateUsed[0] = true;
+          return loadCachedDelegate;
+        };
+    StackManipulation pushExtraContextFactory =
+        MethodVariableAccess.REFERENCE.loadFrom(argumentProviderSlot);
+
+    List<StackManipulation> paramManipulations = new ArrayList<>(extraParams.size() * 2);
+    for (DoFnSignature.Parameter param : extraParams) {
+      paramManipulations.add(pushExtraContextFactory);
+      paramManipulations.add(getExtraContextParameter(param, pushDelegate));
     }
-  }
 
-  private static Implementation getWatermarkEstimatorStateCoderDelegation(
-      TypeDescription doFnType, DoFnSignature signature) {
-    if (signature.processElement().isSplittable()) {
-      if (signature.getWatermarkEstimatorStateCoder() == null) {
-        return MethodDelegation.to(
-            new DefaultWatermarkEstimatorStateCoder(
-                signature.getInitialWatermarkEstimatorState() == null
-                    ? TypeDescriptors.voids()
-                    : signature.getInitialWatermarkEstimatorState().watermarkEstimatorStateT()));
-      } else {
-        return new DowncastingParametersMethodDelegation(
-            doFnType, signature.getWatermarkEstimatorStateCoder().targetMethod());
-      }
-    } else {
-      return ExceptionMethod.throwing(UnsupportedOperationException.class);
+    List<StackManipulation> manipulations = new ArrayList<>(paramManipulations.size() + 4);
+    manipulations.add(MethodVariableAccess.REFERENCE.loadFrom(0));
+    manipulations.add(FieldAccess.forField(delegateField).read());
+    if (delegateUsed[0]) {
+      manipulations.add(Duplication.SINGLE);
+      manipulations.add(MethodVariableAccess.REFERENCE.storeAt(delegateCacheSlot));
     }
-  }
-
-  private static Implementation splitRestrictionDelegation(
-      TypeDescription doFnType, DoFnSignature.@Nullable SplitRestrictionMethod signature) {
-    if (signature == null) {
-      return MethodDelegation.to(DefaultSplitRestriction.class);
-    } else {
-      return new DoFnMethodWithExtraParametersDelegation(doFnType, signature);
-    }
-  }
-
-  private static Implementation truncateRestrictionDelegation(
-      TypeDescription doFnType, DoFnSignature.@Nullable TruncateRestrictionMethod signature) {
-    if (signature == null) {
-      return MethodDelegation.to(DefaultTruncateRestriction.class);
-    } else {
-      return new DoFnMethodWithExtraParametersDelegation(doFnType, signature);
-    }
-  }
-
-  private static Implementation getInitialWatermarkEstimatorStateDelegation(
-      TypeDescription doFnType,
-      DoFnSignature.@Nullable GetInitialWatermarkEstimatorStateMethod signature) {
-    if (signature == null) {
-      return MethodDelegation.to(DefaultGetInitialWatermarkEstimatorState.class);
-    } else {
-      return new DoFnMethodWithExtraParametersDelegation(doFnType, signature);
-    }
-  }
-
-  private static Implementation newWatermarkEstimatorDelegation(
-      TypeDescription doFnType, DoFnSignature.@Nullable NewWatermarkEstimatorMethod signature) {
-    if (signature == null) {
-      return MethodDelegation.to(DefaultNewWatermarkEstimator.class);
-    } else {
-      return new DoFnMethodWithExtraParametersDelegation(doFnType, signature);
-    }
-  }
-
-  private static Implementation newTrackerDelegation(
-      TypeDescription doFnType, DoFnSignature.@Nullable NewTrackerMethod signature) {
-    if (signature == null) {
-      // We must have already verified that in this case the restriction type
-      // is a subtype of HasDefaultTracker.
-      return MethodDelegation.to(DefaultNewTracker.class);
-    } else {
-      return new DoFnMethodWithExtraParametersDelegation(doFnType, signature);
-    }
-  }
-
-  private static Implementation getSizeDelegation(
-      TypeDescription doFnType, DoFnSignature.@Nullable GetSizeMethod signature) {
-    if (signature == null) {
-      return MethodDelegation.to(DefaultGetSize.class);
-    } else {
-      return new GetSizeDelegation(doFnType, signature);
-    }
-  }
-
-  /** Delegates to the given method if available, or does nothing. */
-  private static Implementation delegateOrNoop(
-      TypeDescription doFnType, DoFnSignature.@Nullable DoFnMethod method) {
-    return (method == null)
-        ? FixedValue.originType()
-        : new DoFnMethodDelegation(doFnType, method.targetMethod());
-  }
-
-  /** Delegates method with extra parameters to the given method if available, or does nothing. */
-  private static Implementation delegateMethodWithExtraParametersOrNoop(
-      TypeDescription doFnType, DoFnSignature.@Nullable MethodWithExtraParameters method) {
-    return (method == null)
-        ? FixedValue.originType()
-        : new DoFnMethodWithExtraParametersDelegation(doFnType, method);
-  }
-
-  private static Implementation delegateMethodWithExtraParametersOrThrow(
-      TypeDescription doFnType, DoFnSignature.@Nullable MethodWithExtraParameters method) {
-    return (method == null)
-        ? ExceptionMethod.throwing(UnsupportedOperationException.class)
-        : new DoFnMethodWithExtraParametersDelegation(doFnType, method);
+    manipulations.addAll(paramManipulations);
+    return new StackManipulation.Compound(manipulations);
   }
 
   /**
@@ -809,35 +868,21 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     /** The {@link MethodDescription} of the wrapped {@link DoFn}'s method. */
     protected final MethodDescription targetMethod;
 
-    /** Whether the target method returns non-void. */
-    private final boolean targetHasReturn;
-
     /** Starts {@code null}, initialized by {@link #prepare(InstrumentedType)}. */
     protected @MonotonicNonNull FieldDescription delegateField;
 
-    private final TypeDescription doFnType;
-
-    public DoFnMethodDelegation(TypeDescription doFnType, Method targetMethod) {
-      this.doFnType = doFnType;
+    public DoFnMethodDelegation(Method targetMethod) {
       this.targetMethod = new MethodDescription.ForLoadedMethod(targetMethod);
-      this.targetHasReturn =
-          !TypeDescription.VOID.equals(this.targetMethod.getReturnType().asErasure());
     }
 
     @Override
     public InstrumentedType prepare(InstrumentedType instrumentedType) {
-      TypeDescription.Generic superclassDoFnInvokerBase =
-          checkStateNotNull(
-              instrumentedType.getSuperClass(), // always DoFnInvokerBase
-              "internal error: expected superclass to be DoFnInvokerBase, but was null");
-
-      // Remember the field description of the instrumented type.
+      // Remember the typed delegate field description of the instrumented invoker class.
       delegateField =
-          superclassDoFnInvokerBase
+          instrumentedType
               .getDeclaredFields()
               .filter(ElementMatchers.named(FN_DELEGATE_FIELD_NAME))
               .getOnly();
-      // Delegating the method call doesn't require any changes to the instrumented type.
       return instrumentedType;
     }
 
@@ -852,54 +897,32 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
             MethodVisitor methodVisitor,
             Context implementationContext,
             MethodDescription instrumentedMethod) {
-          // Figure out how many locals we'll need. This corresponds to "this", the parameters
-          // of the instrumented method, and an argument to hold the return value if the target
-          // method has a return value. We properly calculate the size of the return type since
-          // some return types like the primitive double and long require space for 2 locals.
-          int numLocals =
-              1
-                  + instrumentedMethod.getParameters().size()
-                  + (targetHasReturn
-                      ? Type.getReturnType(instrumentedMethod.getDescriptor()).getSize()
-                      : 0);
-
-          Integer returnVarIndex = null;
-          if (targetHasReturn) {
-            // Local comes after formal parameters, so figure out where that is.
-            returnVarIndex = 1; // "this"
-            for (Type param : Type.getArgumentTypes(instrumentedMethod.getDescriptor())) {
-              returnVarIndex += param.getSize();
-            }
-          }
-
-          checkStateNotNull(
-              delegateField, "delegateField is null - must call prepare(...) before delegation");
+          FieldDescription checkedDelegateField =
+              checkStateNotNull(
+                  delegateField,
+                  "delegateField is null - must call prepare(...) before delegation");
 
           StackManipulation manipulation =
               new StackManipulation.Compound(
-                  // Push "this" (DoFnInvoker on top of the stack)
-                  MethodVariableAccess.REFERENCE.loadFrom(0),
-                  // Access this.delegate (DoFn on top of the stack)
-                  FieldAccess.forField(delegateField).read(),
-                  // Cast it to the more precise type
-                  TypeCasting.to(doFnType),
-                  // Run the beforeDelegation manipulations.
-                  // The arguments necessary to invoke the target are on top of the stack.
-                  beforeDelegation(instrumentedMethod),
-                  // Perform the method delegation.
-                  // This will consume the arguments on top of the stack
-                  // Either the stack is now empty (because the targetMethod returns void) or the
-                  // stack contains the return value.
-                  new UserCodeMethodInvocation(returnVarIndex, targetMethod, instrumentedMethod),
-                  // Run the afterDelegation manipulations.
-                  // Either the stack is now empty (because the instrumentedMethod returns void)
-                  // or the stack contains the return value.
-                  afterDelegation(instrumentedMethod));
+                  pushTargetAndArguments(checkedDelegateField, instrumentedMethod),
+                  new UserCodeMethodInvocation(targetMethod, afterDelegation(instrumentedMethod)));
 
           StackManipulation.Size size = manipulation.apply(methodVisitor, implementationContext);
-          return new ByteCodeAppender.Size(size.getMaximalSize(), numLocals);
+          return new ByteCodeAppender.Size(size.getMaximalSize(), numLocals(instrumentedMethod));
         }
       };
+    }
+
+    protected int numLocals(MethodDescription instrumentedMethod) {
+      return instrumentedMethod.getStackSize();
+    }
+
+    protected StackManipulation pushTargetAndArguments(
+        FieldDescription checkedDelegateField, MethodDescription instrumentedMethod) {
+      return new StackManipulation.Compound(
+          MethodVariableAccess.REFERENCE.loadFrom(0),
+          FieldAccess.forField(checkedDelegateField).read(),
+          beforeDelegation(instrumentedMethod));
     }
 
     /**
@@ -920,8 +943,9 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
      * <p>Before this method is called, the stack will either be empty (if the target method returns
      * void) or contain the method return value.
      *
-     * <p>After this method is called, the stack should either be empty (if the instrumented method
-     * returns void) or contain the value for the instrumented method to return).
+     * <p>This manipulation must terminate the method (via {@code RETURN} or {@code ATHROW}) so
+     * control does not fall through into the exception handler emitted by {@link
+     * UserCodeMethodInvocation}.
      */
     protected StackManipulation afterDelegation(MethodDescription instrumentedMethod) {
       return new StackManipulation.Compound(
@@ -939,39 +963,24 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     private final DoFnSignature.MethodWithExtraParameters signature;
 
     public DoFnMethodWithExtraParametersDelegation(
-        TypeDescription clazzDescription, DoFnSignature.MethodWithExtraParameters signature) {
-      super(clazzDescription, signature.targetMethod());
+        DoFnSignature.MethodWithExtraParameters signature) {
+      super(signature.targetMethod());
       this.signature = signature;
     }
 
     @Override
-    protected StackManipulation beforeDelegation(MethodDescription instrumentedMethod) {
-      checkStateNotNull(
-          delegateField, "delegateField is null - must call prepare(...) before delegation");
+    protected int numLocals(MethodDescription instrumentedMethod) {
+      return instrumentedMethod.getStackSize() + 1;
+    }
 
-      // Parameters of the wrapper invoker method:
-      //   DoFn.ArgumentProvider
-      // Parameters of the wrapped DoFn method:
-      //   a dynamic set of allowed "extra" parameters in any order subject to
-      //   validation prior to getting the DoFnSignature
-      ArrayList<StackManipulation> parameters = new ArrayList<>();
-
-      // To load the delegate, push `this` and then access the field
-      StackManipulation pushDelegate =
-          new StackManipulation.Compound(
-              MethodVariableAccess.REFERENCE.loadFrom(0),
-              FieldAccess.forField(delegateField).read());
-
-      StackManipulation pushExtraContextFactory = MethodVariableAccess.REFERENCE.loadFrom(1);
-
-      // Push the extra arguments in their actual order.
-      for (DoFnSignature.Parameter param : signature.extraParameters()) {
-        parameters.add(
-            new StackManipulation.Compound(
-                pushExtraContextFactory,
-                ByteBuddyDoFnInvokerFactory.getExtraContextParameter(param, pushDelegate)));
-      }
-      return new StackManipulation.Compound(parameters);
+    @Override
+    protected StackManipulation pushTargetAndArguments(
+        FieldDescription checkedDelegateField, MethodDescription instrumentedMethod) {
+      return pushTargetAndExtraParameters(
+          checkedDelegateField,
+          signature.extraParameters(),
+          1,
+          instrumentedMethod.getStackSize());
     }
   }
 
@@ -980,8 +989,8 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
    * to its expected type.
    */
   private static class DowncastingParametersMethodDelegation extends DoFnMethodDelegation {
-    DowncastingParametersMethodDelegation(TypeDescription doFnType, Method method) {
-      super(doFnType, method);
+    DowncastingParametersMethodDelegation(Method method) {
+      super(method);
     }
 
     @Override
@@ -1027,14 +1036,14 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
   }
 
   static StackManipulation getExtraContextParameter(
-      DoFnSignature.Parameter parameter, final StackManipulation pushDelegate) {
+      DoFnSignature.Parameter parameter, final Supplier<StackManipulation> pushDelegate) {
 
     return parameter.match(
         new Cases<StackManipulation>() {
           @Override
           public StackManipulation dispatch(StartBundleContextParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         START_BUNDLE_CONTEXT_PARAMETER_METHOD, DoFn.class)));
@@ -1043,7 +1052,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(FinishBundleContextParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         FINISH_BUNDLE_CONTEXT_PARAMETER_METHOD, DoFn.class)));
@@ -1052,7 +1061,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(ProcessContextParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         PROCESS_CONTEXT_PARAMETER_METHOD, DoFn.class)));
@@ -1061,7 +1070,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(ElementParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(ELEMENT_PARAMETER_METHOD, DoFn.class)),
                 TypeCasting.to(new TypeDescription.ForLoadedType(p.elementT().getRawType())));
@@ -1097,7 +1106,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(TimestampParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         TIMESTAMP_PARAMETER_METHOD, DoFn.class)));
@@ -1106,7 +1115,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(CausedByDrainParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         CAUSED_BY_DRAIN_PARAMETER_METHOD, DoFn.class)));
@@ -1115,7 +1124,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(ValueKindParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         VALUE_KIND_PARAMETER_METHOD, DoFn.class)));
@@ -1129,7 +1138,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(TimeDomainParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         TIME_DOMAIN_PARAMETER_METHOD, DoFn.class)));
@@ -1140,7 +1149,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
             String method =
                 p.isRowReceiver() ? OUTPUT_ROW_RECEIVER_METHOD : OUTPUT_PARAMETER_METHOD;
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(method, DoFn.class)));
           }
@@ -1148,7 +1157,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(TaggedOutputReceiverParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         TAGGED_OUTPUT_PARAMETER_METHOD, DoFn.class)));
@@ -1157,7 +1166,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(OnTimerContextParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         ON_TIMER_CONTEXT_PARAMETER_METHOD, DoFn.class)));
@@ -1167,7 +1176,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           public StackManipulation dispatch(
               DoFnSignature.Parameter.OnWindowExpirationContextParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         ON_WINDOW_EXPIRATION_CONTEXT_PARAMETER_METHOD, DoFn.class)));
@@ -1183,7 +1192,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(PaneInfoParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         PANE_INFO_PARAMETER_METHOD, DoFn.class)));
@@ -1279,7 +1288,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(DoFnSignature.Parameter.TimerIdParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         TIMER_ID_PARAMETER_METHOD, DoFn.class)));
@@ -1288,7 +1297,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(CurrentRecordIdParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         CURRENT_RECORD_ID_PARAMETER_METHOD, DoFn.class)));
@@ -1297,7 +1306,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(CurrentRecordOffsetParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         CURRENT_RECORD_OFFSET_PARAMETER_METHOD, DoFn.class)));
@@ -1306,7 +1315,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
           @Override
           public StackManipulation dispatch(FireTimestampParameter p) {
             return new StackManipulation.Compound(
-                pushDelegate,
+                pushDelegate.get(),
                 MethodInvocation.invoke(
                     getExtraContextFactoryMethodDescription(
                         FIRE_TIMESTAMP_PARAMETER_METHOD, DoFn.class)));
@@ -1327,21 +1336,10 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
    */
   private static final class ProcessElementDelegation
       extends DoFnMethodWithExtraParametersDelegation {
-    private static final MethodDescription PROCESS_CONTINUATION_STOP_METHOD;
 
-    static {
-      try {
-        PROCESS_CONTINUATION_STOP_METHOD =
-            new MethodDescription.ForLoadedMethod(DoFn.ProcessContinuation.class.getMethod("stop"));
-      } catch (NoSuchMethodException e) {
-        throw new RuntimeException("Failed to locate ProcessContinuation.stop()");
-      }
-    }
-
-    /** Implementation of {@link MethodDelegation} for the {@link ProcessElement} method. */
-    private ProcessElementDelegation(
-        TypeDescription doFnType, DoFnSignature.ProcessElementMethod signature) {
-      super(doFnType, signature);
+    /** Implementation for the {@link ProcessElement} method. */
+    private ProcessElementDelegation(DoFnSignature.ProcessElementMethod signature) {
+      super(signature);
     }
 
     @Override
@@ -1360,21 +1358,9 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
    * GetSize} method.
    */
   private static final class GetSizeDelegation extends DoFnMethodWithExtraParametersDelegation {
-    private static final MethodDescription VALIDATE_SIZE_METHOD;
-
-    static {
-      try {
-        VALIDATE_SIZE_METHOD =
-            new MethodDescription.ForLoadedMethod(
-                DefaultGetSize.class.getMethod("validateSize", double.class));
-      } catch (NoSuchMethodException e) {
-        throw new RuntimeException("Failed to locate DefaultGetSize.validateSize()");
-      }
-    }
-
-    /** Implementation of {@link MethodDelegation} for the {@link GetSize} method. */
-    private GetSizeDelegation(TypeDescription doFnType, DoFnSignature.GetSizeMethod signature) {
-      super(doFnType, signature);
+    /** Implementation for the {@link GetSize} method. */
+    private GetSizeDelegation(DoFnSignature.GetSizeMethod signature) {
+      super(signature);
     }
 
     @Override
@@ -1386,41 +1372,12 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
 
   private static final class UserCodeMethodInvocation implements StackManipulation {
 
-    private final @Nullable Integer returnVarIndex;
     private final MethodDescription targetMethod;
-    private final MethodDescription instrumentedMethod;
-    private final TypeDescription returnType;
+    private final StackManipulation afterDelegation;
 
-    private final Label wrapStart = new Label();
-    private final Label wrapEnd = new Label();
-    private final Label tryBlockStart = new Label();
-    private final Label tryBlockEnd = new Label();
-    private final Label catchBlockStart = new Label();
-    private final Label catchBlockEnd = new Label();
-
-    private final MethodDescription createUserCodeException;
-
-    UserCodeMethodInvocation(
-        @Nullable Integer returnVarIndex,
-        MethodDescription targetMethod,
-        MethodDescription instrumentedMethod) {
-      this.returnVarIndex = returnVarIndex;
+    UserCodeMethodInvocation(MethodDescription targetMethod, StackManipulation afterDelegation) {
       this.targetMethod = targetMethod;
-      this.instrumentedMethod = instrumentedMethod;
-      this.returnType = targetMethod.getReturnType().asErasure();
-
-      boolean targetMethodReturnsVoid = TypeDescription.VOID.equals(returnType);
-      checkArgument(
-          (returnVarIndex == null) == targetMethodReturnsVoid,
-          "returnVarIndex should be defined if and only if the target method has a return value");
-
-      try {
-        createUserCodeException =
-            new MethodDescription.ForLoadedMethod(
-                UserCodeException.class.getDeclaredMethod("wrap", Throwable.class));
-      } catch (NoSuchMethodException | SecurityException e) {
-        throw new RuntimeException("Unable to find UserCodeException.wrap", e);
-      }
+      this.afterDelegation = afterDelegation;
     }
 
     @Override
@@ -1428,100 +1385,28 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
       return true;
     }
 
-    private Object describeType(Type type) {
-      switch (type.getSort()) {
-        case Type.OBJECT:
-          return type.getInternalName();
-        case Type.INT:
-        case Type.BYTE:
-        case Type.BOOLEAN:
-        case Type.SHORT:
-          return Opcodes.INTEGER;
-        case Type.LONG:
-          return Opcodes.LONG;
-        case Type.DOUBLE:
-          return Opcodes.DOUBLE;
-        case Type.FLOAT:
-          return Opcodes.FLOAT;
-        default:
-          throw new IllegalArgumentException("Unhandled type as method argument: " + type);
-      }
-    }
-
-    private void visitFrame(
-        MethodVisitor mv, boolean localsIncludeReturn, @Nullable String stackTop) {
-      boolean hasReturnLocal = (returnVarIndex != null) && localsIncludeReturn;
-
-      Type[] localTypes = Type.getArgumentTypes(instrumentedMethod.getDescriptor());
-      Object[] locals = new Object[1 + localTypes.length + (hasReturnLocal ? 1 : 0)];
-      TypeDescription.Generic receiverType =
-          checkStateNotNull(
-              instrumentedMethod.getReceiverType(),
-              "invalid static method used as annotated DoFn method");
-      locals[0] = receiverType.asErasure().getInternalName();
-      for (int i = 0; i < localTypes.length; i++) {
-        locals[i + 1] = describeType(localTypes[i]);
-      }
-      if (hasReturnLocal) {
-        locals[locals.length - 1] = describeType(Type.getReturnType(targetMethod.getDescriptor()));
-      }
-
-      Object[] stack = stackTop == null ? new Object[] {} : new Object[] {stackTop};
-
-      mv.visitFrame(Opcodes.F_NEW, locals.length, locals, stack.length, stack);
-    }
-
     @Override
     public StackManipulation.Size apply(MethodVisitor mv, Context context) {
-      StackManipulation.Size size = new StackManipulation.Size(0, 0);
+      Label tryBlockStart = new Label();
+      Label tryBlockEnd = new Label();
+      Label catchBlockStart = new Label();
 
-      mv.visitLabel(wrapStart);
+      mv.visitTryCatchBlock(tryBlockStart, tryBlockEnd, catchBlockStart, THROWABLE_INTERNAL_NAME);
 
-      String throwableName = new TypeDescription.ForLoadedType(Throwable.class).getInternalName();
-      mv.visitTryCatchBlock(tryBlockStart, tryBlockEnd, catchBlockStart, throwableName);
-
-      // The try block attempts to perform the expected operations, then jumps to success
+      // The try block invokes the target user method.
       mv.visitLabel(tryBlockStart);
-      size = size.aggregate(MethodInvocation.invoke(targetMethod).apply(mv, context));
-
-      if (returnVarIndex != null) {
-        Type returnType = Type.getReturnType(targetMethod.getDescriptor());
-        mv.visitVarInsn(returnType.getOpcode(Opcodes.ISTORE), returnVarIndex);
-        size = size.aggregate(new StackManipulation.Size(-1, 0)); // Reduces the size of the stack
-      }
-      mv.visitJumpInsn(Opcodes.GOTO, catchBlockEnd);
+      StackManipulation.Size size = MethodInvocation.invoke(targetMethod).apply(mv, context);
       mv.visitLabel(tryBlockEnd);
+
+      // On normal completion, transform/return the result outside the try block.
+      size = size.aggregate(afterDelegation.apply(mv, context));
 
       // The handler wraps the exception, and then throws.
       mv.visitLabel(catchBlockStart);
-      // In catch block, should have same locals and {Throwable} on the stack.
-      visitFrame(mv, false, throwableName);
-
-      // Create the user code exception and throw
       size =
           size.aggregate(
-              new Compound(MethodInvocation.invoke(createUserCodeException), Throw.INSTANCE)
+              new Compound(MethodInvocation.invoke(CREATE_USER_CODE_EXCEPTION), Throw.INSTANCE)
                   .apply(mv, context));
-
-      mv.visitLabel(catchBlockEnd);
-
-      // After the catch block we should have the return in scope, but nothing on the stack.
-      visitFrame(mv, true, null);
-
-      // After catch block, should have same locals and will have the return on the stack.
-      if (returnVarIndex != null) {
-        Type returnType = Type.getReturnType(targetMethod.getDescriptor());
-        mv.visitVarInsn(returnType.getOpcode(Opcodes.ILOAD), returnVarIndex);
-        size = size.aggregate(new StackManipulation.Size(1, 0)); // Increases the size of the stack
-      }
-      mv.visitLabel(wrapEnd);
-      if (returnVarIndex != null) {
-        // Drop the return type from the locals
-        @SuppressWarnings("nullness") // bytebuddy MethodVisitor not annotated, so we lie
-        @NonNull String nullSignature = null;
-        mv.visitLocalVariable(
-            "res", returnType.getDescriptor(), nullSignature, wrapStart, wrapEnd, returnVarIndex);
-      }
 
       return size;
     }
@@ -1529,14 +1414,13 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
 
   /**
    * A constructor {@link Implementation} for a {@link DoFnInvoker class}. Produces the byte code
-   * for a constructor that takes a single argument and assigns it to the delegate field.
+   * for a constructor that takes a single argument and assigns it to the super and subclass
+   * delegate fields.
    */
   private static final class InvokerConstructor implements Implementation {
-    Class<? extends DoFnInvoker> clazz;
+    static final InvokerConstructor INSTANCE = new InvokerConstructor();
 
-    InvokerConstructor(Class<? extends DoFnInvoker> clazz) {
-      this.clazz = clazz;
-    }
+    private InvokerConstructor() {}
 
     @Override
     public InstrumentedType prepare(InstrumentedType instrumentedType) {
@@ -1545,22 +1429,23 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
 
     @Override
     public ByteCodeAppender appender(final Target implementationTarget) {
+      FieldDescription delegateField =
+          implementationTarget
+              .getInstrumentedType()
+              .getDeclaredFields()
+              .filter(ElementMatchers.named(FN_DELEGATE_FIELD_NAME))
+              .getOnly();
       return (methodVisitor, implementationContext, instrumentedMethod) -> {
         StackManipulation.Size size =
             new StackManipulation.Compound(
-                    // Load the this reference
+                    // super(delegate);
                     MethodVariableAccess.REFERENCE.loadFrom(0),
-                    // Load the delegate argument
                     MethodVariableAccess.REFERENCE.loadFrom(1),
-                    // Invoke the super constructor (default constructor of Object)
-                    MethodInvocation.invoke(
-                        new TypeDescription.ForLoadedType(clazz)
-                            .getDeclaredMethods()
-                            .filter(
-                                ElementMatchers.isConstructor()
-                                    .and(ElementMatchers.takesArguments(DoFn.class)))
-                            .getOnly()),
-                    // Return void.
+                    MethodInvocation.invoke(DOFN_INVOKER_BASE_CONSTRUCTOR),
+                    // this.delegate = delegate;
+                    MethodVariableAccess.REFERENCE.loadFrom(0),
+                    MethodVariableAccess.REFERENCE.loadFrom(1),
+                    FieldAccess.forField(delegateField).write(),
                     MethodReturn.VOID)
                 .apply(methodVisitor, implementationContext);
         return new ByteCodeAppender.Size(size.getMaximalSize(), instrumentedMethod.getStackSize());

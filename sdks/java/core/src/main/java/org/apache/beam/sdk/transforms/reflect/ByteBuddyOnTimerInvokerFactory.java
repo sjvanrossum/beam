@@ -30,6 +30,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutionException;
 import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.asm.AsmVisitorWrapper;
 import net.bytebuddy.description.modifier.FieldManifestation;
 import net.bytebuddy.description.modifier.Visibility;
 import net.bytebuddy.description.type.TypeDescription;
@@ -43,6 +44,7 @@ import net.bytebuddy.implementation.bytecode.member.FieldAccess;
 import net.bytebuddy.implementation.bytecode.member.MethodInvocation;
 import net.bytebuddy.implementation.bytecode.member.MethodReturn;
 import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess;
+import net.bytebuddy.jar.asm.ClassWriter;
 import net.bytebuddy.matcher.ElementMatchers;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.OnTimer;
@@ -184,8 +186,6 @@ class ByteBuddyOnTimerInvokerFactory implements OnTimerInvokerFactory {
       DoFnSignature signature, String timerId) {
     Class<? extends DoFn<?, ?>> fnClass = signature.fnClass();
 
-    final TypeDescription clazzDescription = new TypeDescription.ForLoadedType(fnClass);
-
     final String suffix =
         String.format(
             "%s$%s$%s",
@@ -216,8 +216,11 @@ class ByteBuddyOnTimerInvokerFactory implements OnTimerInvokerFactory {
             //   }
             .method(ElementMatchers.named("invokeOnTimer"))
             .intercept(
-                new InvokeOnTimerDelegation(
-                    clazzDescription, signature.onTimerMethods().get(timerId)));
+                new DoFnMethodWithExtraParametersDelegation(
+                    signature.onTimerMethods().get(timerId)))
+            .visit(
+                new AsmVisitorWrapper.ForDeclaredMethods()
+                    .writerFlags(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS));
 
     DynamicType.Unloaded<?> unloaded = builder.make();
 
@@ -234,8 +237,6 @@ class ByteBuddyOnTimerInvokerFactory implements OnTimerInvokerFactory {
       DoFnSignature signature, String timerId) {
     Class<? extends DoFn<?, ?>> fnClass = signature.fnClass();
 
-    final TypeDescription clazzDescription = new TypeDescription.ForLoadedType(fnClass);
-
     final String suffix =
         String.format(
             "%s$%s$%s",
@@ -266,8 +267,11 @@ class ByteBuddyOnTimerInvokerFactory implements OnTimerInvokerFactory {
             //   }
             .method(ElementMatchers.named("invokeOnTimer"))
             .intercept(
-                new InvokeOnTimerFamilyDelegation(
-                    clazzDescription, signature.onTimerFamilyMethods().get(timerId)));
+                new DoFnMethodWithExtraParametersDelegation(
+                    signature.onTimerFamilyMethods().get(timerId)))
+            .visit(
+                new AsmVisitorWrapper.ForDeclaredMethods()
+                    .writerFlags(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS));
 
     DynamicType.Unloaded<?> unloaded = builder.make();
 
@@ -278,61 +282,6 @@ class ByteBuddyOnTimerInvokerFactory implements OnTimerInvokerFactory {
                 .load(findClassLoader(fnClass.getClassLoader()), getClassLoadingStrategy(fnClass))
                 .getLoaded();
     return res;
-  }
-
-  /**
-   * An "invokeOnTimer" method implementation akin to @ProcessElement, but simpler because no
-   * splitting-related parameters need to be handled.
-   */
-  private static class InvokeOnTimerFamilyDelegation
-      extends DoFnMethodWithExtraParametersDelegation {
-
-    public InvokeOnTimerFamilyDelegation(
-        TypeDescription clazzDescription, DoFnSignature.OnTimerFamilyMethod signature) {
-      super(clazzDescription, signature);
-    }
-
-    @Override
-    public InstrumentedType prepare(InstrumentedType instrumentedType) {
-      // Remember the field description of the instrumented type.
-      // Kind of a hack to set the protected value, because the instrumentedType
-      // is only available to prepare, while we need this information in
-      // beforeDelegation
-      delegateField =
-          instrumentedType
-              .getDeclaredFields() // the delegate is declared on the OnTimerInvoker
-              .filter(ElementMatchers.named(FN_DELEGATE_FIELD_NAME))
-              .getOnly();
-      // Delegating the method call doesn't require any changes to the instrumented type.
-      return instrumentedType;
-    }
-  }
-
-  /**
-   * An "invokeOnTimer" method implementation akin to @ProcessElement, but simpler because no
-   * splitting-related parameters need to be handled.
-   */
-  private static class InvokeOnTimerDelegation extends DoFnMethodWithExtraParametersDelegation {
-
-    public InvokeOnTimerDelegation(
-        TypeDescription clazzDescription, DoFnSignature.OnTimerMethod signature) {
-      super(clazzDescription, signature);
-    }
-
-    @Override
-    public InstrumentedType prepare(InstrumentedType instrumentedType) {
-      // Remember the field description of the instrumented type.
-      // Kind of a hack to set the protected value, because the instrumentedType
-      // is only available to prepare, while we need this information in
-      // beforeDelegation
-      delegateField =
-          instrumentedType
-              .getDeclaredFields() // the delegate is declared on the OnTimerInvoker
-              .filter(ElementMatchers.named(FN_DELEGATE_FIELD_NAME))
-              .getOnly();
-      // Delegating the method call doesn't require any changes to the instrumented type.
-      return instrumentedType;
-    }
   }
 
   /**

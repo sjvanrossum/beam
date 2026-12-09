@@ -21,11 +21,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.verify;
 
+import org.apache.beam.sdk.io.range.OffsetRange;
 import org.apache.beam.sdk.state.TimeDomain;
 import org.apache.beam.sdk.state.TimerSpec;
 import org.apache.beam.sdk.state.TimerSpecs;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.reflect.DoFnInvokersTest;
+import org.apache.beam.sdk.transforms.splittabledofn.RestrictionTracker;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 
 /**
@@ -269,5 +271,17 @@ public class DoFnInvokersTestHelper {
   public static void verifyStaticAnonymousDoFnWithTimersInvoked(
       DoFn<String, String> fn, BoundedWindow window) throws Exception {
     fn.getClass().getMethod("verify", BoundedWindow.class).invoke(fn, window);
+  }
+
+  public static DoFn<String, String> newCrossPackageSplittableDoFn() {
+    return new DoFn<String, String>() {
+      @ProcessElement
+      public void process(ProcessContext c, RestrictionTracker<OffsetRange, Long> tracker) {}
+
+      @GetInitialRestriction
+      public OffsetRange getInitialRestriction() {
+        return new OffsetRange(0, 10);
+      }
+    };
   }
 }

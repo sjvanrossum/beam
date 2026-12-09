@@ -24,6 +24,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -1378,6 +1379,15 @@ public class DoFnInvokersTest {
     DoFnInvoker<String, String> invoker = DoFnInvokers.invokerFor(fn);
     invoker.invokeOnTimer(TimerDeclaration.PREFIX + timerId, "", mockArgumentProvider);
     assertThat(fn.window, equalTo(testWindow));
+  }
+
+  @Test
+  public void testCrossPackageSplittableDoFnDefaults() throws Exception {
+    DoFn<String, String> fn = DoFnInvokersTestHelper.newCrossPackageSplittableDoFn();
+    DoFnInvoker<String, String> invoker = DoFnInvokers.invokerFor(fn);
+    CoderRegistry registry = CoderRegistry.createDefault();
+    assertNotNull(invoker.invokeGetRestrictionCoder(registry));
+    assertNotNull(invoker.invokeGetWatermarkEstimatorStateCoder(registry));
   }
 
   static class StableNameTestDoFn extends DoFn<Void, Void> {

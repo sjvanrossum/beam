@@ -62,9 +62,11 @@ import org.apache.beam.sdk.coders.LengthPrefixCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.StructuredCoder;
+import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.state.BagState;
+import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.MultimapState;
 import org.apache.beam.sdk.state.OrderedListState;
@@ -72,6 +74,8 @@ import org.apache.beam.sdk.state.SetState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.ValueState;
+import org.apache.beam.sdk.transforms.CombineWithContext.CombineFnWithContext;
+import org.apache.beam.sdk.transforms.CombineWithContext.Context;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.Materializations;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
@@ -330,6 +334,58 @@ public class FnApiStateAccessorTest {
     List<String> actual =
         assertLazyByteSizeObservation(client, bagState.read(), StringUtf8Coder.of());
     assertEquals(asList("A1", "A2", "A3", "A4"), actual);
+    accessor.finalizeState();
+  }
+
+  @Test
+  public void testBindCombiningWithContextDoesNotThrowAndCachesInstance() {
+    FakeBeamFnStateClient client = new FakeBeamFnStateClient(ImmutableMap.of());
+    FnApiStateAccessor<String> accessor = createAccessor(client);
+
+    CombineFnWithContext<Integer, Integer, Integer> sumWithContext =
+        new CombineFnWithContext<Integer, Integer, Integer>() {
+          @Override
+          public Integer createAccumulator(Context c) {
+            return 0;
+          }
+
+          @Override
+          public Integer addInput(Integer accum, Integer input, Context c) {
+            return accum + input;
+          }
+
+          @Override
+          public Integer mergeAccumulators(Iterable<Integer> accums, Context c) {
+            int sum = 0;
+            for (int v : accums) {
+              sum += v;
+            }
+            return sum;
+          }
+
+          @Override
+          public Integer extractOutput(Integer accum, Context c) {
+            return accum;
+          }
+        };
+
+    CombiningState<Integer, Integer, Integer> first =
+        accessor.bindCombiningWithContext(
+            STATE_ID,
+            StateSpecs.combining(VarIntCoder.of(), sumWithContext),
+            VarIntCoder.of(),
+            sumWithContext);
+    CombiningState<Integer, Integer, Integer> second =
+        accessor.bindCombiningWithContext(
+            STATE_ID,
+            StateSpecs.combining(VarIntCoder.of(), sumWithContext),
+            VarIntCoder.of(),
+            sumWithContext);
+
+    assertSame(first, second);
+    first.add(3);
+    first.add(4);
+    assertEquals(Integer.valueOf(7), first.read());
     accessor.finalizeState();
   }
 

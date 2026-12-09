@@ -245,6 +245,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   private final PipelineOptions pipelineOptions;
   private final Set<String> runnerCapabilities;
   private final Map<StateKey, Object> stateKeyObjectCache;
+  private final Map<UserStateCacheKeyBase, Object> userStateObjectCache;
   private final Map<TupleTag<?>, SideInputSpec> sideInputSpecMap;
   private final BeamFnStateClient beamFnStateClient;
   private final String ptransformId;
@@ -276,6 +277,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     this.pipelineOptions = pipelineOptions;
     this.runnerCapabilities = runnerCapabilities;
     this.stateKeyObjectCache = Maps.newHashMap();
+    this.userStateObjectCache = Maps.newHashMap();
     this.sideInputSpecMap = sideInputSpecMap;
     this.beamFnStateClient = beamFnStateClient;
     this.ptransformId = ptransformId;
@@ -409,13 +411,12 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   @Override
   public <T> ValueState<T> bindValue(String id, StateSpec<ValueState<T>> spec, Coder<T> coder) {
     return (ValueState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                return new ValueState<T>() {
-                  private final BagUserState<T> impl = createBagUserState(key, coder);
+        userStateObjectCache.computeIfAbsent(
+            createBagUserStateCacheKey(id),
+            cacheKey ->
+                new ValueState<T>() {
+                  private final BagUserState<T> impl =
+                      createBagUserState((BagUserStateCacheKey) cacheKey, coder);
 
                   @Override
                   public void clear() {
@@ -443,21 +444,18 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     impl.get().prefetch();
                     return this;
                   }
-                };
-              }
-            });
+                });
   }
 
   @Override
   public <T> BagState<T> bindBag(String id, StateSpec<BagState<T>> spec, Coder<T> elemCoder) {
     return (BagState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                return new BagState<T>() {
-                  private final BagUserState<T> impl = createBagUserState(key, elemCoder);
+        userStateObjectCache.computeIfAbsent(
+            createBagUserStateCacheKey(id),
+            cacheKey ->
+                new BagState<T>() {
+                  private final BagUserState<T> impl =
+                      createBagUserState((BagUserStateCacheKey) cacheKey, elemCoder);
 
                   @Override
                   public void add(T value) {
@@ -494,9 +492,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                   public void clear() {
                     impl.clear();
                   }
-                };
-              }
-            });
+                });
   }
 
   /**
@@ -516,14 +512,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   @Override
   public <T> SetState<T> bindSet(String id, StateSpec<SetState<T>> spec, Coder<T> elemCoder) {
     return (SetState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                return new SetState<T>() {
+        userStateObjectCache.computeIfAbsent(
+            createMultimapKeysUserStateCacheKey(id),
+            cacheKey ->
+                new SetState<T>() {
                   private final MultimapUserState<T, Void> impl =
-                      createMultimapUserState(key, elemCoder, VoidCoder.of());
+                      createMultimapUserState(
+                          (MultimapKeysUserStateCacheKey) cacheKey, elemCoder, VoidCoder.of());
 
                   @Override
                   public void clear() {
@@ -592,9 +587,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                     impl.keys().prefetch();
                     return this;
                   }
-                };
-              }
-            });
+                });
   }
 
   @Override
@@ -604,14 +597,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<KeyT> mapKeyCoder,
       Coder<ValueT> mapValueCoder) {
     return (MapState<KeyT, ValueT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                return new MapState<KeyT, ValueT>() {
+        userStateObjectCache.computeIfAbsent(
+            createMultimapKeysUserStateCacheKey(id),
+            cacheKey ->
+                new MapState<KeyT, ValueT>() {
                   private final MultimapUserState<KeyT, ValueT> impl =
-                      createMultimapUserState(key, mapKeyCoder, mapValueCoder);
+                      createMultimapUserState(
+                          (MultimapKeysUserStateCacheKey) cacheKey, mapKeyCoder, mapValueCoder);
 
                   @Override
                   public void clear() {
@@ -731,9 +723,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                       }
                     };
                   }
-                };
-              }
-            });
+                });
   }
 
   @Override
@@ -743,14 +733,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<KeyT> keyCoder,
       Coder<ValueT> valueCoder) {
     return (MultimapState<KeyT, ValueT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey stateKey) {
-                return new MultimapState<KeyT, ValueT>() {
+        userStateObjectCache.computeIfAbsent(
+            createMultimapKeysUserStateCacheKey(id),
+            cacheKey ->
+                new MultimapState<KeyT, ValueT>() {
                   private final MultimapUserState<KeyT, ValueT> impl =
-                      createMultimapUserState(stateKey, keyCoder, valueCoder);
+                      createMultimapUserState(
+                          (MultimapKeysUserStateCacheKey) cacheKey, keyCoder, valueCoder);
 
                   @Override
                   public void put(KeyT key, ValueT value) {
@@ -846,23 +835,20 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                   public void clear() {
                     impl.clear();
                   }
-                };
-              }
-            });
+                });
   }
 
   @Override
   public <T> OrderedListState<T> bindOrderedList(
       String id, StateSpec<OrderedListState<T>> spec, Coder<T> elemCoder) {
     return (OrderedListState<T>)
-        stateKeyObjectCache.computeIfAbsent(
-            createOrderedListUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                return new OrderedListState<T>() {
+        userStateObjectCache.computeIfAbsent(
+            createOrderedListUserStateCacheKey(id),
+            cacheKey ->
+                new OrderedListState<T>() {
                   private final OrderedListUserState<T> impl =
-                      createOrderedListUserState(key, elemCoder);
+                      createOrderedListUserState(
+                          (OrderedListUserStateCacheKey) cacheKey, elemCoder);
                   private final TimestampedValueCoder<T> timestampedValueCoder =
                       TimestampedValueCoder.of(elemCoder);
 
@@ -921,9 +907,90 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                       Instant minTimestamp, Instant limitTimestamp) {
                     return this;
                   }
-                };
-              }
-            });
+                });
+  }
+
+  private <ElementT, AccumT, ResultT>
+      CombiningState<ElementT, AccumT, ResultT> createCombiningState(
+          BagUserStateCacheKey cacheKey,
+          Coder<AccumT> accumCoder,
+          CombineFn<ElementT, AccumT, ResultT> combineFn) {
+    // TODO: Support squashing accumulators depending on whether we know of all
+    // remote accumulators and local accumulators or just local accumulators.
+    return new CombiningState<ElementT, AccumT, ResultT>() {
+      private final BagUserState<AccumT> impl = createBagUserState(cacheKey, accumCoder);
+
+      @Override
+      public AccumT getAccum() {
+        Iterator<AccumT> iterator = impl.get().iterator();
+        if (iterator.hasNext()) {
+          return iterator.next();
+        }
+        return combineFn.createAccumulator();
+      }
+
+      @Override
+      public void addAccum(AccumT accum) {
+        Iterator<AccumT> iterator = impl.get().iterator();
+
+        // Only merge if there was a prior value
+        if (iterator.hasNext()) {
+          accum = combineFn.mergeAccumulators(ImmutableList.of(iterator.next(), accum));
+          // Since there was a prior value, we need to clear.
+          impl.clear();
+        }
+
+        impl.append(accum);
+      }
+
+      @Override
+      public AccumT mergeAccumulators(Iterable<AccumT> accumulators) {
+        return combineFn.mergeAccumulators(accumulators);
+      }
+
+      @Override
+      public CombiningState<ElementT, AccumT, ResultT> readLater() {
+        impl.get().prefetch();
+        return this;
+      }
+
+      @Override
+      public ResultT read() {
+        Iterator<AccumT> iterator = impl.get().iterator();
+        if (iterator.hasNext()) {
+          return combineFn.extractOutput(iterator.next());
+        }
+        return combineFn.defaultValue();
+      }
+
+      @Override
+      public void add(ElementT value) {
+        AccumT newAccumulator = combineFn.addInput(getAccum(), value);
+        impl.clear();
+        impl.append(newAccumulator);
+      }
+
+      @Override
+      public ReadableState<Boolean> isEmpty() {
+        return new ReadableState<Boolean>() {
+          @Override
+          public @Nullable Boolean read() {
+            return !impl.get().iterator().hasNext();
+          }
+
+          @Override
+          public ReadableState<Boolean> readLater() {
+            impl.get().prefetch();
+            return this;
+          }
+        };
+      }
+
+      @Override
+      public void clear() {
+        impl.clear();
+      }
+    };
   }
 
   @Override
@@ -933,89 +1000,10 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<AccumT> accumCoder,
       CombineFn<ElementT, AccumT, ResultT> combineFn) {
     return (CombiningState<ElementT, AccumT, ResultT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            new Function<StateKey, Object>() {
-              @Override
-              public Object apply(StateKey key) {
-                // TODO: Support squashing accumulators depending on whether we know of all
-                // remote accumulators and local accumulators or just local accumulators.
-                return new CombiningState<ElementT, AccumT, ResultT>() {
-                  private final BagUserState<AccumT> impl = createBagUserState(key, accumCoder);
-
-                  @Override
-                  public AccumT getAccum() {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-                    if (iterator.hasNext()) {
-                      return iterator.next();
-                    }
-                    return combineFn.createAccumulator();
-                  }
-
-                  @Override
-                  public void addAccum(AccumT accum) {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-
-                    // Only merge if there was a prior value
-                    if (iterator.hasNext()) {
-                      accum = combineFn.mergeAccumulators(ImmutableList.of(iterator.next(), accum));
-                      // Since there was a prior value, we need to clear.
-                      impl.clear();
-                    }
-
-                    impl.append(accum);
-                  }
-
-                  @Override
-                  public AccumT mergeAccumulators(Iterable<AccumT> accumulators) {
-                    return combineFn.mergeAccumulators(accumulators);
-                  }
-
-                  @Override
-                  public CombiningState<ElementT, AccumT, ResultT> readLater() {
-                    impl.get().prefetch();
-                    return this;
-                  }
-
-                  @Override
-                  public ResultT read() {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-                    if (iterator.hasNext()) {
-                      return combineFn.extractOutput(iterator.next());
-                    }
-                    return combineFn.defaultValue();
-                  }
-
-                  @Override
-                  public void add(ElementT value) {
-                    AccumT newAccumulator = combineFn.addInput(getAccum(), value);
-                    impl.clear();
-                    impl.append(newAccumulator);
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public @Nullable Boolean read() {
-                        return !impl.get().iterator().hasNext();
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.get().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-                };
-              }
-            });
+        userStateObjectCache.computeIfAbsent(
+            createBagUserStateCacheKey(id),
+            cacheKey ->
+                createCombiningState((BagUserStateCacheKey) cacheKey, accumCoder, combineFn));
   }
 
   @Override
@@ -1026,12 +1014,11 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
           Coder<AccumT> accumCoder,
           CombineFnWithContext<ElementT, AccumT, ResultT> combineFn) {
     return (CombiningState<ElementT, AccumT, ResultT>)
-        stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
-            key ->
-                bindCombining(
-                    id,
-                    spec,
+        userStateObjectCache.computeIfAbsent(
+            createBagUserStateCacheKey(id),
+            cacheKey ->
+                createCombiningState(
+                    (BagUserStateCacheKey) cacheKey,
                     accumCoder,
                     CombineFnUtil.bindContext(
                         combineFn,
@@ -1098,39 +1085,6 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   private Cache<?, ?> getCacheFor(StateKey stateKey) {
     switch (stateKey.getTypeCase()) {
-      case BAG_USER_STATE:
-        for (CacheToken token : cacheTokens.get()) {
-          if (!token.hasUserState()) {
-            continue;
-          }
-          return Caches.subCache(
-              processWideCache,
-              new UserStateCacheTokenKey(token.getToken()),
-              new BagUserStateCacheKey(stateKey.getBagUserState()));
-        }
-        break;
-      case MULTIMAP_KEYS_USER_STATE:
-        for (CacheToken token : cacheTokens.get()) {
-          if (!token.hasUserState()) {
-            continue;
-          }
-          return Caches.subCache(
-              processWideCache,
-              new UserStateCacheTokenKey(token.getToken()),
-              new MultimapKeysUserStateCacheKey(stateKey.getMultimapKeysUserState()));
-        }
-        break;
-      case ORDERED_LIST_USER_STATE:
-        for (CacheToken token : cacheTokens.get()) {
-          if (!token.hasUserState()) {
-            continue;
-          }
-          return Caches.subCache(
-              processWideCache,
-              new UserStateCacheTokenKey(token.getToken()),
-              new OrderedListUserStateCacheKey(stateKey.getOrderedListUserState()));
-        }
-        break;
       case ITERABLE_SIDE_INPUT:
         for (CacheToken token : cacheTokens.get()) {
           if (!token.hasSideInput()) {
@@ -1177,10 +1131,23 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return Caches.subCache(bundleCache.get(), stateKey);
   }
 
-  private <T> BagUserState<T> createBagUserState(StateKey stateKey, Coder<T> valueCoder) {
+  private Cache<?, ?> getCacheForUserState(UserStateCacheKeyBase cacheKey) {
+    for (CacheToken token : cacheTokens.get()) {
+      if (!token.hasUserState()) {
+        continue;
+      }
+      return Caches.subCache(
+          processWideCache, new UserStateCacheTokenKey(token.getToken()), cacheKey);
+    }
+    return Caches.subCache(bundleCache.get(), cacheKey);
+  }
+
+  private <T> BagUserState<T> createBagUserState(
+      BagUserStateCacheKey cacheKey, Coder<T> valueCoder) {
+    StateKey stateKey = createBagUserStateKey(cacheKey);
     BagUserState<T> rval =
         new BagUserState<>(
-            getCacheFor(stateKey),
+            getCacheForUserState(cacheKey),
             beamFnStateClient,
             processBundleInstructionId.get(),
             stateKey,
@@ -1192,19 +1159,24 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   // Shared base for implementation of cache keys with the same
   // fields that also uses the subclass for hashing and equality.
   private abstract static class UserStateCacheKeyBase implements Weighted {
-    private final String ptransformId;
-    private final String stateId;
-    private final ByteString window;
-    private final ByteString key;
+    final String ptransformId;
+    final String stateId;
+    final ByteString window;
+    final ByteString key;
     private final int hash;
 
     protected UserStateCacheKeyBase(
-        Class subclass, String ptransformId, String stateId, ByteString window, ByteString key) {
+        Class<?> subclass, String ptransformId, String stateId, ByteString window, ByteString key) {
       this.ptransformId = ptransformId;
       this.stateId = stateId;
       this.window = window;
       this.key = key;
-      this.hash = Objects.hash(subclass, ptransformId, stateId, window, key);
+      int h = subclass.hashCode();
+      h = 31 * h + ptransformId.hashCode();
+      h = 31 * h + stateId.hashCode();
+      h = 31 * h + window.hashCode();
+      h = 31 * h + key.hashCode();
+      this.hash = h;
     }
 
     @Override
@@ -1236,32 +1208,34 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   }
 
   private static final class BagUserStateCacheKey extends UserStateCacheKeyBase {
-    public BagUserStateCacheKey(StateKey.BagUserState proto) {
-      super(
-          BagUserStateCacheKey.class,
-          proto.getTransformId(),
-          proto.getUserStateId(),
-          proto.getWindow(),
-          proto.getKey());
+    public BagUserStateCacheKey(
+        String ptransformId, String stateId, ByteString window, ByteString key) {
+      super(BagUserStateCacheKey.class, ptransformId, stateId, window, key);
     }
   }
 
-  private StateKey createBagUserStateKey(String stateId) {
+  private BagUserStateCacheKey createBagUserStateCacheKey(String stateId) {
+    return new BagUserStateCacheKey(
+        ptransformId, stateId, encodedCurrentWindowSupplier.get(), encodedCurrentKeySupplier.get());
+  }
+
+  private static StateKey createBagUserStateKey(BagUserStateCacheKey cacheKey) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getBagUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
-        .setTransformId(ptransformId)
-        .setUserStateId(stateId);
+        .setWindow(cacheKey.window)
+        .setKey(cacheKey.key)
+        .setTransformId(cacheKey.ptransformId)
+        .setUserStateId(cacheKey.stateId);
     return builder.build();
   }
 
   private <KeyT, ValueT> MultimapUserState<KeyT, ValueT> createMultimapUserState(
-      StateKey stateKey, Coder<KeyT> keyCoder, Coder<ValueT> valueCoder) {
+      MultimapKeysUserStateCacheKey cacheKey, Coder<KeyT> keyCoder, Coder<ValueT> valueCoder) {
+    StateKey stateKey = createMultimapKeysUserStateKey(cacheKey);
     MultimapUserState<KeyT, ValueT> rval =
         new MultimapUserState(
-            getCacheFor(stateKey),
+            getCacheForUserState(cacheKey),
             beamFnStateClient,
             processBundleInstructionId.get(),
             stateKey,
@@ -1272,32 +1246,34 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   }
 
   private static final class MultimapKeysUserStateCacheKey extends UserStateCacheKeyBase {
-    public MultimapKeysUserStateCacheKey(StateKey.MultimapKeysUserState proto) {
-      super(
-          MultimapKeysUserStateCacheKey.class,
-          proto.getTransformId(),
-          proto.getUserStateId(),
-          proto.getWindow(),
-          proto.getKey());
+    public MultimapKeysUserStateCacheKey(
+        String ptransformId, String stateId, ByteString window, ByteString key) {
+      super(MultimapKeysUserStateCacheKey.class, ptransformId, stateId, window, key);
     }
   }
 
-  private StateKey createMultimapKeysUserStateKey(String stateId) {
+  private MultimapKeysUserStateCacheKey createMultimapKeysUserStateCacheKey(String stateId) {
+    return new MultimapKeysUserStateCacheKey(
+        ptransformId, stateId, encodedCurrentWindowSupplier.get(), encodedCurrentKeySupplier.get());
+  }
+
+  private static StateKey createMultimapKeysUserStateKey(MultimapKeysUserStateCacheKey cacheKey) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getMultimapKeysUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
-        .setTransformId(ptransformId)
-        .setUserStateId(stateId);
+        .setWindow(cacheKey.window)
+        .setKey(cacheKey.key)
+        .setTransformId(cacheKey.ptransformId)
+        .setUserStateId(cacheKey.stateId);
     return builder.build();
   }
 
   private <T> OrderedListUserState<T> createOrderedListUserState(
-      StateKey stateKey, Coder<T> valueCoder) {
+      OrderedListUserStateCacheKey cacheKey, Coder<T> valueCoder) {
+    StateKey stateKey = createOrderedListUserStateKey(cacheKey);
     OrderedListUserState<T> rval =
         new OrderedListUserState<>(
-            getCacheFor(stateKey),
+            getCacheForUserState(cacheKey),
             beamFnStateClient,
             processBundleInstructionId.get(),
             stateKey,
@@ -1307,24 +1283,25 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   }
 
   private static final class OrderedListUserStateCacheKey extends UserStateCacheKeyBase {
-    public OrderedListUserStateCacheKey(StateKey.OrderedListUserState proto) {
-      super(
-          OrderedListUserStateCacheKey.class,
-          proto.getTransformId(),
-          proto.getUserStateId(),
-          proto.getWindow(),
-          proto.getKey());
+    public OrderedListUserStateCacheKey(
+        String ptransformId, String stateId, ByteString window, ByteString key) {
+      super(OrderedListUserStateCacheKey.class, ptransformId, stateId, window, key);
     }
   }
 
-  private StateKey createOrderedListUserStateKey(String stateId) {
+  private OrderedListUserStateCacheKey createOrderedListUserStateCacheKey(String stateId) {
+    return new OrderedListUserStateCacheKey(
+        ptransformId, stateId, encodedCurrentWindowSupplier.get(), encodedCurrentKeySupplier.get());
+  }
+
+  private static StateKey createOrderedListUserStateKey(OrderedListUserStateCacheKey cacheKey) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getOrderedListUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
-        .setTransformId(ptransformId)
-        .setUserStateId(stateId);
+        .setWindow(cacheKey.window)
+        .setKey(cacheKey.key)
+        .setTransformId(cacheKey.ptransformId)
+        .setUserStateId(cacheKey.stateId);
     return builder.build();
   }
 
@@ -1342,6 +1319,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     } finally {
       stateFinalizers.clear();
       stateKeyObjectCache.clear();
+      userStateObjectCache.clear();
       if (encodedCurrentKeySupplier != null) {
         encodedCurrentKeySupplier.reset();
       }

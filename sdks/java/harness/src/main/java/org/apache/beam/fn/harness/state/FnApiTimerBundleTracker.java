@@ -18,7 +18,6 @@
 package org.apache.beam.fn.harness.state;
 
 import com.google.auto.value.AutoValue;
-import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Table;
@@ -85,11 +84,15 @@ public class FnApiTimerBundleTracker<K> {
 
     public abstract Table<String, String, Timer<K>> getModifiedTimerIds();
 
-    @SuppressWarnings({"nullness"})
-    static <K> Modifications<K> create() {
-      Comparator<TimeDomain> timeDomainComparator =
-          (td1, td2) -> {
-            // We prioritize processing-time timers,as those tend to be more latency sensitive.
+    // We don't compare userKey or window, as all timers in the TreeSet already have the same
+    // key/window.
+    @SuppressWarnings("nullness")
+    private static final Comparator<TimerInfo<?>> TIMER_INFO_COMPARATOR =
+        (o1, o2) -> {
+          TimeDomain td1 = o1.getTimeDomain();
+          TimeDomain td2 = o2.getTimeDomain();
+          if (td1 != td2) {
+            // We prioritize processing-time timers, as those tend to be more latency sensitive.
             if (td1 == TimeDomain.PROCESSING_TIME && td2 == TimeDomain.EVENT_TIME) {
               return -1;
             } else if (td1 == TimeDomain.EVENT_TIME && td2 == TimeDomain.PROCESSING_TIME) {
@@ -97,27 +100,29 @@ public class FnApiTimerBundleTracker<K> {
             } else {
               return td1.compareTo(td2);
             }
-          };
+          }
+          Timer<?> t1 = o1.getTimer();
+          Timer<?> t2 = o2.getTimer();
+          int cmp = Boolean.compare(t2.getClearBit(), t1.getClearBit());
+          if (cmp != 0) {
+            return cmp;
+          }
+          cmp = t1.getFireTimestamp().compareTo(t2.getFireTimestamp());
+          if (cmp != 0) {
+            return cmp;
+          }
+          cmp = t1.getHoldTimestamp().compareTo(t2.getHoldTimestamp());
+          if (cmp != 0) {
+            return cmp;
+          }
+          return t1.getDynamicTimerTag().compareTo(t2.getDynamicTimerTag());
+        };
 
-      // We don't compare userKey or window, as all timers in the TreeSet already have the same
-      // key/window.
-      Comparator<TimerInfo<K>> comparator =
-          (o1, o2) -> {
-            ComparisonChain chain =
-                ComparisonChain.start()
-                    .compare(o1.getTimeDomain(), o2.getTimeDomain(), timeDomainComparator)
-                    .compareTrueFirst(o1.getTimer().getClearBit(), o2.getTimer().getClearBit())
-                    .compare(o1.getTimer().getFireTimestamp(), o2.getTimer().getFireTimestamp())
-                    .compare(o1.getTimer().getHoldTimestamp(), o2.getTimer().getHoldTimestamp())
-                    .compare(
-                        o1.getTimer().getDynamicTimerTag(), o2.getTimer().getDynamicTimerTag());
-            return chain.result();
-          };
-
+    static <K> Modifications<K> create() {
       return new AutoValue_FnApiTimerBundleTracker_Modifications<>(
-          Sets.newTreeSet(comparator),
-          Sets.newTreeSet(comparator),
-          Sets.newTreeSet(comparator),
+          Sets.newTreeSet(TIMER_INFO_COMPARATOR),
+          Sets.newTreeSet(TIMER_INFO_COMPARATOR),
+          Sets.newTreeSet(TIMER_INFO_COMPARATOR),
           HashBasedTable.create());
     }
   }

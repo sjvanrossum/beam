@@ -29,11 +29,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.beam.fn.harness.state.FnApiTimerBundleTracker.Modifications;
+import org.apache.beam.fn.harness.state.FnApiTimerBundleTracker.TimerInfo;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.KvCoder;
@@ -314,5 +316,36 @@ public class FnApiTimerBundleTrackerTest {
     currentKey.set(k0Next);
     Modifications<byte[]> secondBundleKey0 = tracker.getBundleModifications();
     assertNotSame(firstBundleKey0, secondBundleKey0);
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void testModifiedTimersOrderedByFireHoldAndTag() {
+    AtomicReference<byte[]> currentKey = new AtomicReference<>(utf8("k1"));
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
+    FnApiTimerBundleTracker<byte[]> tracker =
+        new FnApiTimerBundleTracker<>(
+            ByteArrayCoder.of(),
+            (Coder<BoundedWindow>) (Coder) GlobalWindow.Coder.INSTANCE,
+            currentKey::get,
+            currentWindow::get);
+
+    // Register timers out of order to verify ordering by fireTimestamp, then holdTimestamp,
+    // then dynamicTimerTag.
+    tracker.timerModified(
+        "t", TimeDomain.EVENT_TIME, timer(utf8("k1"), "tag-d", GlobalWindow.INSTANCE, 200, 100));
+    tracker.timerModified(
+        "t", TimeDomain.EVENT_TIME, timer(utf8("k1"), "tag-a", GlobalWindow.INSTANCE, 100, 200));
+    tracker.timerModified(
+        "t", TimeDomain.EVENT_TIME, timer(utf8("k1"), "tag-c", GlobalWindow.INSTANCE, 100, 100));
+    tracker.timerModified(
+        "t", TimeDomain.EVENT_TIME, timer(utf8("k1"), "tag-b", GlobalWindow.INSTANCE, 100, 100));
+
+    List<String> tagsInOrder = new ArrayList<>();
+    for (TimerInfo<byte[]> timerInfo :
+        tracker.getBundleModifications().getModifiedEventTimersOrdered()) {
+      tagsInOrder.add(timerInfo.getTimer().getDynamicTimerTag());
+    }
+    assertEquals(Arrays.asList("tag-b", "tag-c", "tag-a", "tag-d"), tagsInOrder);
   }
 }

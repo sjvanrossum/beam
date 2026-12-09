@@ -23,12 +23,12 @@ import static org.apache.beam.sdk.util.common.ReflectHelpers.findClassLoader;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.MapMaker;
-import com.google.common.collect.Maps;
 import com.google.common.primitives.Primitives;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -69,6 +69,7 @@ import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess;
 import net.bytebuddy.jar.asm.ClassWriter;
 import net.bytebuddy.jar.asm.Label;
 import net.bytebuddy.jar.asm.MethodVisitor;
+import net.bytebuddy.jar.asm.Opcodes;
 import net.bytebuddy.jar.asm.Type;
 import net.bytebuddy.matcher.ElementMatchers;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
@@ -80,6 +81,7 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.DoFn.GetSize;
 import org.apache.beam.sdk.transforms.DoFn.ProcessElement;
 import org.apache.beam.sdk.transforms.DoFn.TruncateRestriction;
+import org.apache.beam.sdk.transforms.reflect.DoFnSignature.OnTimerFamilyMethod;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.OnTimerMethod;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.BundleFinalizerParameter;
 import org.apache.beam.sdk.transforms.reflect.DoFnSignature.Parameter.Cases;
@@ -141,6 +143,7 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
   private static final MethodDescription PROCESS_CONTINUATION_STOP_METHOD;
   private static final MethodDescription VALIDATE_SIZE_METHOD;
   private static final MethodDescription DOFN_INVOKER_BASE_CONSTRUCTOR;
+  private static final MethodDescription DOFN_INVOKER_BASE_INVOKE_ON_TIMER_METHOD;
 
   static {
     try {
@@ -155,6 +158,10 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
       DOFN_INVOKER_BASE_CONSTRUCTOR =
           new MethodDescription.ForLoadedConstructor(
               DoFnInvokerBase.class.getDeclaredConstructor(DoFn.class));
+      DOFN_INVOKER_BASE_INVOKE_ON_TIMER_METHOD =
+          new MethodDescription.ForLoadedMethod(
+              DoFnInvokerBase.class.getMethod(
+                  "invokeOnTimer", String.class, String.class, DoFnInvoker.ArgumentProvider.class));
     } catch (NoSuchMethodException | SecurityException e) {
       throw new ExceptionInInitializerError(e);
     }
@@ -314,34 +321,8 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
       implements DoFnInvoker<InputT, OutputT> {
     protected DoFnT delegate;
 
-    private Map<String, OnTimerInvoker> onTimerInvokers = Maps.newHashMap();
-    private Map<String, OnTimerInvoker> onTimerFamilyInvokers = Maps.newHashMap();
-
     public DoFnInvokerBase(DoFnT delegate) {
       this.delegate = delegate;
-    }
-
-    /**
-     * Associates the given timer ID with the given {@link OnTimerInvoker}.
-     *
-     * <p>ByteBuddy does not like to generate conditional code, so we use a map + lookup of the
-     * timer ID rather than a generated conditional branch to choose which OnTimerInvoker to invoke.
-     *
-     * <p>This method has package level access as it is intended only for assembly of the {@link
-     * DoFnInvokerBase} not by any subclass.
-     */
-    void addOnTimerInvoker(String timerId, OnTimerInvoker onTimerInvoker) {
-      this.onTimerInvokers.put(timerId, onTimerInvoker);
-    }
-
-    /**
-     * Associates the given timerFamily ID with the given {@link OnTimerInvoker}.
-     *
-     * <p>ByteBuddy does not like to generate conditional code, so we use a map + lookup of the
-     * timer ID rather than a generated conditional branch to choose which OnTimerInvoker to invoke.
-     */
-    void addOnTimerFamilyInvoker(String timerFamilyId, OnTimerInvoker onTimerInvoker) {
-      this.onTimerFamilyInvokers.put(timerFamilyId, onTimerInvoker);
     }
 
     @Override
@@ -349,21 +330,12 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
         String timerId,
         String timerFamilyId,
         DoFnInvoker.ArgumentProvider<InputT, OutputT> arguments) {
-      @Nullable OnTimerInvoker onTimerInvoker =
-          timerFamilyId.isEmpty()
-              ? onTimerInvokers.get(timerId)
-              : onTimerFamilyInvokers.get(timerFamilyId);
-
-      if (onTimerInvoker != null) {
-        onTimerInvoker.invokeOnTimer(arguments);
-      } else {
-        throw new IllegalArgumentException(
-            String.format(
-                "Attempted to invoke timer %s on %s, but that timer is not registered."
-                    + " This is the responsibility of the runner, which must only deliver"
-                    + " registered timers.",
-                timerId, delegate.getClass().getName()));
-      }
+      throw new IllegalArgumentException(
+          String.format(
+              "Attempted to invoke timer %s on %s, but that timer is not registered."
+                  + " This is the responsibility of the runner, which must only deliver"
+                  + " registered timers.",
+              timerId, delegate.getClass().getName()));
     }
 
     @Override
@@ -491,22 +463,6 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
       DoFnInvokerBase<InputT, OutputT, DoFn<InputT, OutputT>> invoker =
           (DoFnInvokerBase<InputT, OutputT, DoFn<InputT, OutputT>>)
               invokerConstructor.newInstance(fn);
-
-      if (signature.onTimerMethods() != null) {
-        for (OnTimerMethod onTimerMethod : signature.onTimerMethods().values()) {
-          invoker.addOnTimerInvoker(
-              onTimerMethod.id(), OnTimerInvokers.forTimer(fn, onTimerMethod.id()));
-        }
-      }
-
-      if (signature.onTimerFamilyMethods() != null) {
-        for (DoFnSignature.OnTimerFamilyMethod onTimerFamilyMethod :
-            signature.onTimerFamilyMethods().values()) {
-          invoker.addOnTimerFamilyInvoker(
-              onTimerFamilyMethod.id(),
-              OnTimerInvokers.forTimerFamily(fn, onTimerFamilyMethod.id()));
-        }
-      }
       return invoker;
     } catch (InstantiationException
         | IllegalAccessException
@@ -735,7 +691,8 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     // Only override optional DoFnInvoker methods when the DoFn defines them; defaults are
     // inherited directly from DoFnInvokerBase.
     builder =
-        interceptWithExtraParametersIfPresent(builder, "invokeStartBundle", signature.startBundle());
+        interceptWithExtraParametersIfPresent(
+            builder, "invokeStartBundle", signature.startBundle());
     builder =
         interceptWithExtraParametersIfPresent(
             builder, "invokeFinishBundle", signature.finishBundle());
@@ -795,6 +752,17 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     builder =
         interceptWithExtraParametersIfPresent(
             builder, "invokeNewWatermarkEstimator", signature.newWatermarkEstimator());
+
+    boolean hasOnTimerMethods =
+        signature.onTimerMethods() != null && !signature.onTimerMethods().isEmpty();
+    boolean hasOnTimerFamilyMethods =
+        signature.onTimerFamilyMethods() != null && !signature.onTimerFamilyMethods().isEmpty();
+    if (hasOnTimerMethods || hasOnTimerFamilyMethods) {
+      builder =
+          builder
+              .method(ElementMatchers.named("invokeOnTimer"))
+              .intercept(new OnTimerMethodDelegation(signature));
+    }
 
     // All generated control-flow merges in this class have identical reference types on
     // incoming edges, so ASM's COMPUTE_FRAMES never triggers getCommonSuperClass on user
@@ -977,10 +945,140 @@ class ByteBuddyDoFnInvokerFactory implements DoFnInvokerFactory {
     protected StackManipulation pushTargetAndArguments(
         FieldDescription checkedDelegateField, MethodDescription instrumentedMethod) {
       return pushTargetAndExtraParameters(
-          checkedDelegateField,
-          signature.extraParameters(),
-          1,
-          instrumentedMethod.getStackSize());
+          checkedDelegateField, signature.extraParameters(), 1, instrumentedMethod.getStackSize());
+    }
+  }
+
+  /**
+   * Implements {@link DoFnInvoker#invokeOnTimer} directly inside the generated {@link DoFnInvoker}
+   * class using conditional branches instead of per-instance {@link Map} lookups and separate
+   * {@link OnTimerInvoker} instances.
+   */
+  private static final class OnTimerMethodDelegation implements Implementation {
+    private final Map<String, OnTimerMethod> onTimerMethods;
+    private final Map<String, OnTimerFamilyMethod> onTimerFamilyMethods;
+    private @MonotonicNonNull FieldDescription delegateField;
+
+    OnTimerMethodDelegation(DoFnSignature signature) {
+      this.onTimerMethods =
+          signature.onTimerMethods() != null ? signature.onTimerMethods() : Collections.emptyMap();
+      this.onTimerFamilyMethods =
+          signature.onTimerFamilyMethods() != null
+              ? signature.onTimerFamilyMethods()
+              : Collections.emptyMap();
+    }
+
+    @Override
+    public InstrumentedType prepare(InstrumentedType instrumentedType) {
+      delegateField =
+          instrumentedType
+              .getDeclaredFields()
+              .filter(ElementMatchers.named(FN_DELEGATE_FIELD_NAME))
+              .getOnly();
+      return instrumentedType;
+    }
+
+    @Override
+    public ByteCodeAppender appender(final Target implementationTarget) {
+      return (mv, implementationContext, instrumentedMethod) -> {
+        FieldDescription checkedDelegateField =
+            checkStateNotNull(
+                delegateField, "delegateField is null - must call prepare(...) before delegation");
+
+        Label timerFamilyDispatch = new Label();
+        Label unhandledTimer = new Label();
+        int maxStack = 4;
+
+        // Check timerFamilyId.isEmpty() (timerFamilyId is in slot 2).
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "isEmpty", "()Z", false);
+        mv.visitJumpInsn(Opcodes.IFEQ, timerFamilyDispatch);
+
+        // Dispatch @OnTimer methods by timerId (slot 1).
+        for (OnTimerMethod onTimerMethod : onTimerMethods.values()) {
+          maxStack =
+              Math.max(
+                  maxStack,
+                  emitTimerBranch(
+                      mv,
+                      implementationContext,
+                      instrumentedMethod,
+                      checkedDelegateField,
+                      onTimerMethod.id(),
+                      1,
+                      onTimerMethod));
+        }
+        mv.visitJumpInsn(Opcodes.GOTO, unhandledTimer);
+
+        // Dispatch @OnTimerFamily methods by timerFamilyId (slot 2).
+        mv.visitLabel(timerFamilyDispatch);
+        for (OnTimerFamilyMethod onTimerFamilyMethod : onTimerFamilyMethods.values()) {
+          maxStack =
+              Math.max(
+                  maxStack,
+                  emitTimerBranch(
+                      mv,
+                      implementationContext,
+                      instrumentedMethod,
+                      checkedDelegateField,
+                      onTimerFamilyMethod.id(),
+                      2,
+                      onTimerFamilyMethod));
+        }
+
+        // Fallback to DoFnInvokerBase.invokeOnTimer for unregistered timer IDs.
+        mv.visitLabel(unhandledTimer);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitVarInsn(Opcodes.ALOAD, 3);
+        mv.visitMethodInsn(
+            Opcodes.INVOKESPECIAL,
+            DOFN_INVOKER_BASE_INVOKE_ON_TIMER_METHOD
+                .getDeclaringType()
+                .asErasure()
+                .getInternalName(),
+            DOFN_INVOKER_BASE_INVOKE_ON_TIMER_METHOD.getInternalName(),
+            DOFN_INVOKER_BASE_INVOKE_ON_TIMER_METHOD.getDescriptor(),
+            false);
+        mv.visitInsn(Opcodes.RETURN);
+
+        return new ByteCodeAppender.Size(maxStack, instrumentedMethod.getStackSize() + 1);
+      };
+    }
+
+    private static int emitTimerBranch(
+        MethodVisitor mv,
+        Context implementationContext,
+        MethodDescription instrumentedMethod,
+        FieldDescription delegateField,
+        String expectedId,
+        int idSlot,
+        DoFnSignature.MethodWithExtraParameters methodSignature) {
+      Label nextBranch = new Label();
+      mv.visitLdcInsn(expectedId);
+      mv.visitVarInsn(Opcodes.ALOAD, idSlot);
+      mv.visitMethodInsn(
+          Opcodes.INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false);
+      mv.visitJumpInsn(Opcodes.IFEQ, nextBranch);
+
+      MethodDescription targetMethod =
+          new MethodDescription.ForLoadedMethod(methodSignature.targetMethod());
+
+      // In invokeOnTimer(String, String, ArgumentProvider), ArgumentProvider is slot 3 and
+      // slot 4 is available to cache `this.delegate`.
+      StackManipulation branchBody =
+          new StackManipulation.Compound(
+              pushTargetAndExtraParameters(
+                  delegateField,
+                  methodSignature.extraParameters(),
+                  3,
+                  instrumentedMethod.getStackSize()),
+              new UserCodeMethodInvocation(targetMethod, MethodReturn.VOID));
+      StackManipulation.Size size = branchBody.apply(mv, implementationContext);
+
+      mv.visitLabel(nextBranch);
+      return size.getMaximalSize();
     }
   }
 
